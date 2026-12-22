@@ -288,7 +288,7 @@ export class SoundFileBase {
 	}
 
 	/** Creates all known plugins in the state that is stored in the module. */
-	protected createPlugins(): void {
+	createPlugins(): void {
 		const plugins = this.m_MixPlugins.map((slot, i) => (slot?.isValid() ? createPlugin(this, slot, i) : null));
 		this.m_plugins = plugins.some(plugin => plugin !== null) ? plugins : [];
 	}

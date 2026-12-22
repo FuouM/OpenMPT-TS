@@ -238,7 +238,10 @@ export function resetVariables(doc: SongDocument): void {
 			Object.assign(ins, { nFadeOut: 256, nGlobalVol: 64, nPan: 128, nMixPlug: 0, nVolSwing: 0, nPanSwing: 0, nCutSwing: 0, nResSwing: 0 });
 			ins.dwFlags &= ~D.INS_SETPANNING;
 		}
-		for(const chn of snd.ChnSettings) Object.assign(chn, defaultChannelSettings());
+		for(const chn of snd.ChnSettings) {
+			Object.assign(chn, defaultChannelSettings());
+			delete chn.color;
+		}
 		resetSamples(doc, 'compo');
 	});
 }

@@ -39,7 +39,8 @@ export class Player extends EffectsEngine {
 	srcMode: number = D.SRCMODE_SINC8LP;
 	/** 0 = mono, 128 = unchanged, 256 = doubled difference between left and right. */
 	stereoSeparation = 128;
-	private m_nMixChannels = 0;
+	/** Number of channels that are mixed in the current tick */
+	m_nMixChannels = 0;
 	/** Pitch modulation of the current channel if its instrument uses a custom tuning. */
 	private vibratoFactor = 1;
 	private arpeggioSteps = 0;
@@ -107,8 +108,39 @@ export class Player extends EffectsEngine {
 		this.ResetPlayPos();
 	}
 
-	/** Makes sure that there is something left to render. */
-	private prepareTick(): boolean {
+	/**
+	 * Plays one pattern repeatedly from a row, with the current tempo, volume etc. The order position does not change, but it can be set.
+	 * With `singleRow`, the song pauses after the row, while the notes continue.
+	 */
+	LoopPattern(pattern: number, row = 0, { order = this.m_PlayState.m_nCurrentOrder, singleRow = false } = {}): void {
+		const s = this.m_PlayState, pat = this.Patterns[pattern];
+		s.m_nBufferCount = 0;
+		if(!pat) {
+			s.m_flags &= ~D.SONG_PATTERNLOOP;
+			return;
+		}
+		s.m_nCurrentOrder = s.m_nNextOrder = order;
+		s.m_nPattern = pattern;
+		s.m_nRow = s.m_nNextRow = row < pat.numRows ? row : 0;
+		s.m_nTickCount = D.TICKS_ROW_FINISHED;
+		s.m_nPatternDelay = s.m_nFrameDelay = s.m_nextPatStartRow = 0;
+		s.m_flags |= D.SONG_PATTERNLOOP | (singleRow ? D.SONG_STEP : 0);
+	}
+	/** While the song is paused, only the notes that are already playing continue. */
+	get paused(): boolean { return (this.m_PlayState.m_flags & D.SONG_PAUSED) !== 0; }
+	set paused(on: boolean) {
+		const s = this.m_PlayState;
+		s.m_flags = on ? s.m_flags | D.SONG_PAUSED : s.m_flags & ~D.SONG_PAUSED;
+	}
+	/** Has to be called if a channel gets a new note between two ticks, so that it is only mixed again after the next tick. */
+	removeFromMix(channel: number): void {
+		const { ChnMix } = this.m_PlayState, mixed = ChnMix.subarray(0, this.m_nMixChannels).filter(i => i !== channel);
+		ChnMix.set(mixed);
+		this.m_nMixChannels = mixed.length;
+	}
+
+	/** Makes sure that there is something left to render, by processing the next tick if necessary. Returns false after the end of the song. */
+	prepareTick(): boolean {
 		const state = this.m_PlayState;
 		if(state.m_flags & D.SONG_ENDREACHED) return false;
 		if(state.m_nBufferCount > 0) return true;
@@ -244,44 +276,48 @@ export class Player extends EffectsEngine {
 		while(++s.m_nTickCount >= s.TicksOnRow()) {
 			const order = this.Order;
 			const ignoreRow = this.NextRow((s.m_flags & D.SONG_BREAKTOROW) !== 0);
-			const songEnd = order.length;
-			const patternAt = (ord: number): number => {
-				const pat = ord < order.length ? order.at(ord) : D.PATTERNINDEX_INVALID;
-				return pat < this.Patterns.length && !this.isPattern(pat) ? D.PATTERNINDEX_SKIP : pat;
-			};
-			s.m_nPattern = patternAt(s.m_nCurrentOrder);
-			while(s.m_nPattern >= this.Patterns.length) {
-				if(s.m_nPattern === D.PATTERNINDEX_INVALID || s.m_nCurrentOrder >= songEnd) {
-					// End of song: find the restart position
-					let restart = order.restartPos;
-					if(restart === 0 && s.m_nCurrentOrder <= songEnd && s.m_nCurrentOrder > 0) {
-						// Subtune detection: restart after the previous separator
-						for(let ord = s.m_nCurrentOrder - 1; ord > 0; ord--) {
-							if(order.at(ord) === D.PATTERNINDEX_INVALID) {
-								restart = ord + 1;
-								break;
+			if(!(s.m_flags & D.SONG_PATTERNLOOP)) {
+				const songEnd = order.length;
+				const patternAt = (ord: number): number => {
+					const pat = ord < order.length ? order.at(ord) : D.PATTERNINDEX_INVALID;
+					return pat < this.Patterns.length && !this.isPattern(pat) ? D.PATTERNINDEX_SKIP : pat;
+				};
+				s.m_nPattern = patternAt(s.m_nCurrentOrder);
+				while(s.m_nPattern >= this.Patterns.length) {
+					if(s.m_nPattern === D.PATTERNINDEX_INVALID || s.m_nCurrentOrder >= songEnd) {
+						// End of song: find the restart position
+						let restart = order.restartPos;
+						if(restart === 0 && s.m_nCurrentOrder <= songEnd && s.m_nCurrentOrder > 0) {
+							// Subtune detection: restart after the previous separator
+							for(let ord = s.m_nCurrentOrder - 1; ord > 0; ord--) {
+								if(order.at(ord) === D.PATTERNINDEX_INVALID) {
+									restart = ord + 1;
+									break;
+								}
 							}
 						}
+						s.m_nCurrentOrder = restart;
+						s.m_flags &= ~D.SONG_BREAKTOROW;
+						while(s.m_nCurrentOrder < order.length && order.at(s.m_nCurrentOrder) === D.PATTERNINDEX_SKIP) s.m_nCurrentOrder++;
+						if(s.m_nCurrentOrder >= order.length || !this.isPattern(order.at(s.m_nCurrentOrder))) {
+							this.m_visitedRows.initialize();
+							return false;
+						}
+					} else {
+						s.m_nCurrentOrder++;
 					}
-					s.m_nCurrentOrder = restart;
-					s.m_flags &= ~D.SONG_BREAKTOROW;
-					while(s.m_nCurrentOrder < order.length && order.at(s.m_nCurrentOrder) === D.PATTERNINDEX_SKIP) s.m_nCurrentOrder++;
-					if(s.m_nCurrentOrder >= order.length || !this.isPattern(order.at(s.m_nCurrentOrder))) {
-						this.m_visitedRows.initialize();
-						return false;
-					}
-				} else {
-					s.m_nCurrentOrder++;
+					s.m_nPattern = patternAt(s.m_nCurrentOrder);
 				}
-				s.m_nPattern = patternAt(s.m_nCurrentOrder);
+				s.m_nNextOrder = s.m_nCurrentOrder;
 			}
-			s.m_nNextOrder = s.m_nCurrentOrder;
 
 			let pattern = this.Patterns[s.m_nPattern];
 			if(!pattern) return false;
 			if(s.m_nRow >= pattern.numRows) s.m_nRow = 0;
 
-			if(this.m_visitedRows.visit(s.m_nCurrentOrder, s.m_nRow, s.Chn, ignoreRow)) {
+			// A pattern that is looped for editing never ends.
+			const isLoopedPattern = (s.m_flags & D.SONG_PATTERNLOOP) !== 0;
+			if(!isLoopedPattern && this.m_visitedRows.visit(s.m_nCurrentOrder, s.m_nRow, s.Chn, ignoreRow)) {
 				if(this.m_nRepeatCount) {
 					if(this.m_nRepeatCount > 0) this.m_nRepeatCount--;
 					// Forget all but the current row
@@ -296,7 +332,7 @@ export class Player extends EffectsEngine {
 				}
 			}
 
-			this.SetupNextRow(pattern.numRows);
+			this.SetupNextRow(pattern.numRows, isLoopedPattern);
 			for(let i = 0; i < this.GetNumChannels(); i++) this.startRow(s.Chn[i], pattern.get(s.m_nRow, i));
 
 			s.m_nCurrentRowsPerBeat = pattern.rowsPerBeat || this.m_nDefaultRowsPerBeat;
@@ -305,6 +341,10 @@ export class Player extends EffectsEngine {
 			s.m_nTickCount = s.m_nMusicSpeed;
 		}
 		if(!s.m_nMusicSpeed) s.m_nMusicSpeed = 1;
+		if((s.m_flags & D.SONG_STEP) && s.m_nTickCount >= s.TicksOnRow() - 1) {
+			// The end of a single row
+			s.m_flags = (s.m_flags & ~D.SONG_STEP) | D.SONG_PAUSED;
+		}
 		if(s.m_nTickCount) {
 			s.m_flags &= ~D.SONG_FIRSTTICK;
 			if(!(this.m_nType & XMMT2) && (this.m_nType !== D.MOD_TYPE_MOD || (this.m_SongFlags & D.SONG_PT_MODE))
@@ -390,11 +430,11 @@ export class Player extends EffectsEngine {
 		return ignoreRow;
 	}
 
-	private SetupNextRow(numRows: number): void {
+	private SetupNextRow(numRows: number, patternLoop = false): void {
 		const s = this.m_PlayState;
 		s.m_nNextRow = s.m_nRow + 1;
 		if(s.m_nNextRow < numRows) return;
-		s.m_nNextOrder = s.m_nCurrentOrder + 1;
+		if(!patternLoop) s.m_nNextOrder = s.m_nCurrentOrder + 1;
 		s.m_nNextRow = 0;
 		if(this.behaviour(D.kFT2LoopE60Restart)) {
 			// FT2 starts the next pattern on the row of the last E60 command
@@ -957,7 +997,13 @@ export class Player extends EffectsEngine {
 	/** Processes one tick: advances the song and computes volume, panning and pitch of all channels. */
 	private ReadNote(): boolean {
 		const s = this.m_PlayState;
-		if(!this.ProcessRow() || s.m_nMusicTempo === 0) return false;
+		if(s.m_flags & D.SONG_PAUSED) {
+			s.m_nTickCount = 0;
+			s.m_nMusicSpeed ||= 6;
+			s.m_nMusicTempo ||= 125 * D.TEMPO_FRACT;
+		} else if(!this.ProcessRow() || s.m_nMusicTempo === 0) {
+			return false;
+		}
 		s.m_globalScriptState.NextGlobalTick(s, this);
 		s.m_nSamplesPerTick = this.GetTickDuration(s);
 		s.m_nBufferCount = s.m_nSamplesPerTick;

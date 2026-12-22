@@ -114,6 +114,14 @@ export class SongRenderer {
 		this.totalFrames = Math.min(this.maxFrames, Math.max(0, Math.round(Number.isFinite(seconds) ? seconds * this.sampleRate : 0)));
 	}
 
+	/** Current position; the last one of the song stays while it fades out. */
+	get position(): { order: number; pattern: number; row: number } {
+		const { m_nCurrentOrder: order, m_nPattern: pattern, m_nRow: row, m_flags } = this.snd.m_PlayState;
+		if(!(m_flags & D.SONG_FADINGSONG)) this.lastPosition = { order, pattern, row };
+		return this.lastPosition;
+	}
+	private lastPosition = { order: 0, pattern: 0, row: 0 };
+
 	/** Renders up to `count` frames of interleaved stereo. Returns null after the end of the song. */
 	read(count = 16384): Float32Array | null {
 		const { snd, orders } = this, out = new Float32Array(count * 2);

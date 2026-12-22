@@ -5,12 +5,14 @@
 
 import type { MixPluginSlot } from '../mixplugin.ts';
 import { clamp, roundHalfAway } from '../util.ts';
+import { lfoFrequency } from './parameters.ts';
 import { clampParam, MixPlugin, type PluginHost } from './plugin.ts';
 
 const f = Math.fround;
 const AMPLITUDE = 0, OFFSET = 1, FREQUENCY = 2, TEMPO_SYNC = 3, WAVEFORM = 4, POLARITY = 5, BYPASSED = 6, LOOP_MODE = 7, CURRENT_PHASE = 8, NUM_PARAMETERS = 9;
 const Waveform = { Sine: 0, Triangle: 1, Saw: 2, Square: 3, SHNoise: 4, SmoothNoise: 5, NumWaveforms: 6 } as const;
 const CHUNK_SIZE = 33;
+const NO_PARAMETER = 0xFFFFFFFF;
 
 /** Controls a parameter of the plugin it is routed to. The audio is passed on unchanged. */
 export class LFOPlugin extends MixPlugin {
@@ -19,7 +21,7 @@ export class LFOPlugin extends MixPlugin {
 	private offset = 0.5;
 	private frequency = f(0.290241);
 	private waveForm: number = Waveform.Sine;
-	private outputParam = 0xFFFFFFFF;
+	private outputParam = NO_PARAMETER;
 	private tempoSync = false;
 	private polarity = false;
 	private bypassed = false;
@@ -38,6 +40,13 @@ export class LFOPlugin extends MixPlugin {
 		super(host, slot, index);
 		this.recalculateFrequency();
 	}
+
+	/** Parameter of the output plugin that is controlled, or MIDI CC number if {@link targetIsCC} is set; null = none */
+	get targetParameter(): number | null { return this.outputParam === NO_PARAMETER ? null : this.outputParam; }
+	set targetParameter(index: number | null) { this.outputParam = index ?? NO_PARAMETER; }
+	/** Whether MIDI messages are sent instead of changing a parameter */
+	get targetIsCC(): boolean { return this.outputToCC; }
+	set targetIsCC(on: boolean) { this.outputToCC = on; }
 
 	private target(): MixPlugin | null {
 		const out = this.slot.outputPlugin;
@@ -139,23 +148,7 @@ export class LFOPlugin extends MixPlugin {
 	}
 
 	private recalculateFrequency(): void {
-		let frequency = 0.25 * Math.pow(2, this.frequency * 8) - 0.25;
-		if(this.tempoSync) {
-			if(frequency > 0.00045) {
-				let freqLog = Math.log(frequency) / Math.LN2;
-				let freqFrac = freqLog - Math.floor(freqLog);
-				freqLog -= freqFrac;
-				// Lock to powers of two and 1.5 times or 1.333333... times the powers of two
-				if(freqFrac < 0.20751874963942190927313052802609) freqFrac = 0;
-				else if(freqFrac < 0.5) freqFrac = 0.41503749927884381854626105605218;
-				else if(freqFrac < 0.79248125036057809072686947197391) freqFrac = 0.58496250072115618145373894394782;
-				else freqFrac = 1;
-				frequency = Math.pow(2, freqLog + freqFrac) * 0.5;
-			} else {
-				frequency = 0;
-			}
-		}
-		this.computedFrequency = frequency;
+		this.computedFrequency = lfoFrequency(this.frequency, this.tempoSync);
 		this.recalculateIncrement();
 	}
 

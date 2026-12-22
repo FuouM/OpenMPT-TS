@@ -35,6 +35,7 @@ const ICONS = {
 	theme: 'M8 2a6 6 0 1 0 0 12A6 6 0 1 0 8 2zm0 1.5v9a4.5 4.5 0 0 1 0-9z',
 	add: 'M7.2 3h1.6v4.2H13v1.6H8.8V13H7.2V8.8H3V7.2h4.2z',
 	remove: 'M3 7.2h10v1.6H3z',
+	close: 'M4.4 3.3L8 6.9l3.6-3.6 1.1 1.1L9.1 8l3.6 3.6-1.1 1.1L8 9.1l-3.6 3.6-1.1-1.1L6.9 8 3.3 4.4z',
 	copy: 'M2.5 2.5h8V5H13v8.5H5V11H2.5zM4 4v5.5h1V5h4V4z',
 	up: 'M8 4l5 6.5H3z',
 	down: 'M8 12L3 5.5h10z',
@@ -292,7 +293,7 @@ function row(label: string, id: string, control: HTMLElement, title?: string, ..
 	return h('div', { class: 'prop', title }, h('label', { for: id }, label), control, ...more);
 }
 
-export function numberControl({ label, get, set, enabled, title, min, max, step = 1, digits = 0 }: ControlOptions<number> & { min?: number; max?: number; step?: number; digits?: number }): Control {
+export function numberControl({ label, get, set, enabled, title, min, max, step = 1, digits = 0 }: ControlOptions<number> & { min?: number; max?: number; step?: number | 'any'; digits?: number }): Control {
 	const id = newId();
 	const show = (): string => String(Number(get().toFixed(digits)));
 	const commit = (): void => {
@@ -395,3 +396,7 @@ export function fitCanvas(canvas: HTMLCanvasElement, width: number, height: numb
 	g.setTransform(ratio, 0, 0, ratio, 0, 0);
 	return g;
 }
+
+/** Colours in files are stored as 0xBBGGRR. */
+export const colorToCss = (color: number): string => `#${[color, color >> 8, color >> 16].map(v => (v & 0xFF).toString(16).padStart(2, '0')).join('')}`;
+export const cssToColor = (css: string): number => [1, 3, 5].reduce((color, pos, i) => color | (parseInt(css.slice(pos, pos + 2), 16) << (i * 8)), 0);

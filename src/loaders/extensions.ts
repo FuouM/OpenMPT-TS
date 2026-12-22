@@ -149,7 +149,7 @@ export function loadExtendedSongProperties(snd: SoundFile, file: FileReader, ign
 	const behaviour = snd.m_playBehaviour, order = snd.Order;
 	behaviour.fill(0);
 	while(file.canRead(7)) {
-		const code = readCode(file, ['DTFR', 'RSMP', 'AUTH', 'CUES', 'SWNG']);
+		const code = readCode(file, ['DTFR', 'RSMP', 'AUTH', 'CUES', 'SWNG', 'CCOL']);
 		if(code === null) break;
 		const size = file.u16();
 		if(!file.canRead(size)) break;
@@ -175,6 +175,16 @@ export function loadExtendedSongProperties(snd: SoundFile, file: FileReader, ign
 			break;
 		}
 		case 'AUTH': snd.m_songArtist = decodeText(spacePadded(chunk.str(size)), 'utf-8'); break;
+		case 'CCOL': {
+			const inFile = size >> 2;
+			if(!ignoreChannelCount) snd.setNumChannels(clamp(snd.GetNumChannels(), inFile, D.MAX_BASECHANNELS));
+			for(let chn = 0; chn < Math.min(inFile, snd.GetNumChannels()); chn++) {
+				const color = chunk.u32();
+				if(color >>> 24) delete snd.ChnSettings[chn].color;
+				else snd.ChnSettings[chn].color = color;
+			}
+			break;
+		}
 		case 'ChnS':
 			if(size <= (D.MAX_BASECHANNELS - 64) * 2 && size % 2 === 0 && (snd.m_nType & (D.MOD_TYPE_IT | D.MOD_TYPE_MPT))) {
 				const inFile = 64 + size / 2;

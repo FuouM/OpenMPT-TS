@@ -9,6 +9,7 @@ import { hasCommand, hasNote, hasVolCommand } from '../specifications.ts';
 import { clamp, muldivr } from '../util.ts';
 import type { SongDocument } from './document.ts';
 import { parameteredMacroType, volumeSliderMax } from './effectinfo.ts';
+import type { Chord } from './keyboard.ts';
 import { activeInstrument, Column, instrumentGroupSize } from './pattern.ts';
 import { isPcEvent, MAX_COLUMN_VALUE, parseEffectLetter, parseVolumeLetter, pcParam, pcValue, setPcParam, setPcValue } from './patternformat.ts';
 
@@ -50,13 +51,6 @@ export const KEYBOARD_LAYOUTS = {
 		'KeyI', 'Digit9', 'KeyO', 'Digit0', 'KeyP',
 	],
 } as const satisfies Record<string, readonly string[]>;
-
-export interface Chord {
-	/** Base note from 0 to 11, or `relative` to use the note that is already in the pattern. */
-	key: number | 'relative';
-	/** Further notes in semitones: from the base note in relative chords, otherwise from the C below it */
-	notes: readonly number[];
-}
 
 /**
  * Enters notes and numbers in pattern cells like the keyboard of the tracker. Digits are shifted in from the right, and effects are
@@ -146,12 +140,14 @@ export class PatternEntry {
 		return this.note(pos, noteInOctave(this.doc, offset, octave, m.instr));
 	}
 
-	/** Returns the notes of a chord. `note` is the pressed key, and `previous` the note in the pattern. */
-	chordNotes(chord: Chord, note: number, previous = 0): number[] {
-		const { specs } = this.doc;
-		const relative = chord.key === 'relative';
-		const key = relative ? (isNote(previous) ? previous : note) : note - (note - D.NOTE_MIN) % 12 + (chord.key as number);
-		const base = relative ? key : note - (note - D.NOTE_MIN) % 12;
+	/**
+	 * Returns the notes of a chord. `note` is the pressed key, `previous` the note in the pattern, and `octaveStart` the first note of
+	 * the current octave (default: that of the pressed key).
+	 */
+	chordNotes(chord: Chord, note: number, previous = 0, octaveStart = note - (note - D.NOTE_MIN) % 12): number[] {
+		const { specs } = this.doc, isRelative = chord.key === 'relative';
+		const key = isRelative ? (isNote(previous) ? previous : note) : octaveStart + (chord.key as number);
+		const base = isRelative ? key : key - (key - D.NOTE_MIN) % 12;
 		return [key, ...chord.notes.map(n => base + n)].filter(n => isNote(n) && hasNote(specs, n));
 	}
 	/** Enters the notes of a chord in consecutive channels, or in the given ones. */

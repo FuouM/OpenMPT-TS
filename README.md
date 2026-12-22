@@ -10,6 +10,7 @@ It loads tracker modules, renders them to PCM, converts and saves them, without 
 - **Saving**: MOD, S3M, XM, IT and MPTM, with conversion between them
 - AdLib/OPL instruments, custom tunings, the built-in plugins, Ogg Vorbis and MP3 samples
 - **Tracker**: an editor that runs in the browser, with patterns, samples, instruments and plugins
+- **Command line**: shows, checks, measures, renders, converts, creates and edits modules, with JSON output for scripts and AI agents
 
 ## Tracker
 
@@ -19,7 +20,7 @@ npm run web        # builds it and serves it on http://localhost:8080/
 npm run build:web  # only builds it: dist-web/ can be put on any static web server
 ```
 
-It opens and saves files on your computer; nothing is uploaded. Most keys are the same as in OpenMPT; F1 shows them.
+It opens and saves files on your computer; nothing is uploaded. Most keys are the same as in OpenMPT; F1 shows them, and they can be changed there.
 The user interface was written for the browser and is not a port of the original one. It was only tested in Chromium.
 
 `src/editor` contains the editing functions without any user interface.
@@ -60,10 +61,39 @@ writeFileSync('song.it', saveModule(mod.soundFile)); // without a conversion, th
 `mod.soundFile` gives access to the engine itself, including patterns, samples and instruments.
 The library only needs standard JavaScript, so it also runs in browsers; Web Audio output is up to the application.
 
-On the command line, after `npm run build`:
+## Command line
+
+The program `openmpt-ts` is `node dist/cli.js` after `npm run build`, or `node src/cli.ts` without building.
 
 ```sh
-node dist/cli.js song.xm song.wav
+openmpt-ts info song.xm                                # title, length, orders, message...
+openmpt-ts show song.xm --order 3 --rows 0-15 --describe
+openmpt-ts render song.xm song.wav --orders 4-7 --channel 2
+openmpt-ts convert song.xm song.it
+openmpt-ts help
+```
+
+It is also meant for scripts and AI agents, which cannot hear the result or use the graphical tracker:
+
+- `--json` writes one JSON value. Errors are JSON, too, and say what is allowed. Exit codes: 0 = success, 1 = problem with a file or operation, 2 = wrong usage.
+- It never asks questions, only replaces files with `--force`, and writes a file completely or not at all. `-` is the standard input or output.
+- `new` and `edit` perform a list of operations from a JSON file. `openmpt-ts ops` explains them, `effects <format>` lists the effects and limits
+  of a format, and `plugins` the effect plugins. Patterns are written in the same text form in which `show` prints them.
+- `check` finds missing samples, silent notes, clipping and the like; `new` and `edit` do this, too.
+- `analyze` measures loudness, balance, frequency bands and silence for every section and channel, and `picture` draws the waveform and spectrogram.
+
+```sh
+cat > song.json <<'END'
+[
+  {"op": "song", "title": "Demo", "tempo": 125, "speed": 6},
+  {"op": "sample", "sample": 1, "wave": "saw", "name": "Lead", "volume": 40},
+  {"op": "pattern", "pattern": 0, "rows": 32},
+  {"op": "write", "pattern": 0, "row": 0, "step": 4, "cells": ["C-5 01|C-3 01 v32", "E-5 01", "G-5 01|G-3 01 v32", "=== |==="]},
+  {"op": "orders", "orders": [0, 0]}
+]
+END
+openmpt-ts new demo.it --channels 4 --ops song.json
+openmpt-ts analyze demo.it --channels
 ```
 
 ## Accuracy
@@ -74,18 +104,19 @@ libopenmpt with its default settings and the same block size. `npm test` checks 
 Known deviations:
 - Filter coefficients and some plugins are calculated with functions like `Math.pow`, which can round differently than those of the C library
   in use. In rare cases, the output then differs by about 10<sup>-6</sup> of full scale, or 5·10<sup>-5</sup> with plugins.
-- Random vibrato, panning and plugin waveforms use different random numbers.
+- Random vibrato, volume, panning and filter variations and plugin waveforms use different random numbers.
 - Damaged files can behave differently, for example if the order list refers to missing patterns.
 
-Most formats were only tested with generated files, as listed in `test/fixtures/reference.json`.
+Besides the generated files listed in `test/fixtures/reference.json`, 80 songs from [The Mod Archive](https://modarchive.org/) were compared
+over their whole length (MOD, S3M, XM, IT, MPTM, MO3, MED, MTM, GDM, DBM, DIGI and MT2; up to 7 minutes). All of them were identical except for the first two
+deviations above. The songs are not part of this repository. The other formats were only tested with generated files.
 
 Seeking works like in libopenmpt, too: it calculates the effects and sample positions up to the target instead of
 playing everything, so notes that are already sounding there can differ from continuous playback.
 
 ## Not ported
 
-- VST plugins and MIDI output
-- In the tracker: changing the keys, the chord and tuning editors, MIDI macros, and tempo swing
+- VST plugins, MIDI output and MIDI mapping
 - Samples stored in separate files
 
 ## Development

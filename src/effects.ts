@@ -794,7 +794,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 		return nnaChn;
 	}
 
-	private StopOldNNA(chn: ModChannel, channel: number): void {
+	StopOldNNA(chn: ModChannel, channel: number): void {
 		if((chn.dwFlags & D.CHN_ADLIB) && this.m_opl) this.m_opl.NoteCut(channel);
 	}
 

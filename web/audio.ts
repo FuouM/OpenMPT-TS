@@ -2,14 +2,11 @@
 // BSD-3-Clause, see LICENSE.
 // Playback and note previews, based on CMainFrame::PlayMod and CModDoc::PlayNote.
 
-import { ResetFlags } from '../src/channel.ts';
 import * as D from '../src/defs.ts';
-import { startAt } from '../src/editor/index.ts';
+import { playNote, type PreviewOptions, releaseNote, startAt } from '../src/editor/index.ts';
 import type { ModInstrument } from '../src/instrument.ts';
-import { isNote } from '../src/modcommand.ts';
 import type { SoundFile } from '../src/index.ts';
 import type { ModSample } from '../src/sample.ts';
-import { ModSequence } from '../src/sequence.ts';
 import type { FromWorklet, ToWorklet } from './worklet.ts';
 
 export const SAMPLE_RATE = 48000;
@@ -45,19 +42,6 @@ export interface PlayingNote {
 	envelopes: readonly [volume: number, panning: number, pitch: number];
 }
 
-export interface PreviewOptions {
-	/** Instrument, or sample in modules without instruments */
-	instr?: number;
-	/** Plays a sample directly. */
-	sample?: number;
-	/** 0 to 256 */
-	volume?: number;
-	/** Channel whose plugin is used */
-	channel?: number;
-	/** Start position in frames */
-	offset?: number;
-}
-
 export interface PlayOptions {
 	mode: 'song' | 'pattern' | 'row';
 	order: number;
@@ -82,10 +66,6 @@ export class Playback {
 	private starting: Promise<void> | null = null;
 
 	private snd: SoundFile | null = null;
-	private originalProcessRow: () => boolean = () => false;
-	/** Order list with a single item for playing a pattern repeatedly */
-	private loopSequence: ModSequence | null = null;
-	private loopOrder = 0;
 	private repeats = true;
 	private startSeconds = 0;
 	private volumeValue = 1;
@@ -106,36 +86,7 @@ export class Playback {
 		this.snd = snd;
 		snd.SetMixingFreq(SAMPLE_RATE);
 		snd.setSongFlag(D.SONG_PLAYALLSONGS, false);
-		this.originalProcessRow = snd['ProcessRow'];
-		// Not enumerable, so that it does not affect copies of the module for exporting it.
-		Object.defineProperty(snd, 'ProcessRow', { value: () => this.processRow(), configurable: true });
-		snd.m_PlayState.m_flags |= D.SONG_PAUSED;
-	}
-
-	/** Runs a function while the order list only contains the repeated pattern. */
-	private withSequence<T>(fn: () => T): T {
-		const snd = this.snd!, { Sequences, currentSequence } = snd, original = Sequences[currentSequence];
-		if(!this.loopSequence) return fn();
-		Sequences[currentSequence] = this.loopSequence;
-		try {
-			return fn();
-		} finally {
-			Sequences[currentSequence] = original;
-		}
-	}
-
-	/** While the song is paused, only the notes that are already playing continue. */
-	private processRow(): boolean {
-		const snd = this.snd!, s = snd.m_PlayState;
-		if(s.m_flags & D.SONG_PAUSED) {
-			s.m_nTickCount = 0;
-			s.m_nMusicSpeed ||= 6;
-			s.m_nMusicTempo ||= 125 * D.TEMPO_FRACT;
-			return true;
-		}
-		const result = this.withSequence(() => this.originalProcessRow.call(snd));
-		if(result && this.mode === 'row' && s.m_nTickCount >= s.TicksOnRow() - 1) s.m_flags |= D.SONG_PAUSED;
-		return result;
+		snd.paused = true;
 	}
 
 	// ---------------------------------------------------------------- Song
@@ -159,18 +110,10 @@ export class Playback {
 		if(!snd) return;
 		this.halt();
 		if(snd.isPattern(snd.Order.at(order))) startAt(snd, snd.currentSequence, order, row);
-		if(mode !== 'song' || !snd.isPattern(snd.Order.at(order))) {
-			this.loopSequence = new ModSequence();
-			this.loopSequence.orders.push(pattern);
-			this.loopOrder = order;
-			const s = snd.m_PlayState;
-			s.m_nCurrentOrder = s.m_nNextOrder = 0;
-			s.m_nNextRow = row;
-			s.m_nTickCount = D.TICKS_ROW_FINISHED;
-			this.withSequence(() => snd.m_visitedRows.initialize());
-		}
-		snd.m_nRepeatCount = this.loopSequence || this.repeats ? -1 : 0;
-		snd.m_PlayState.m_flags &= ~D.SONG_PAUSED;
+		const isLoop = mode !== 'song' || !snd.isPattern(snd.Order.at(order));
+		if(isLoop) snd.LoopPattern(pattern, row, { order, singleRow: mode === 'row' });
+		snd.m_nRepeatCount = isLoop || this.repeats ? -1 : 0;
+		snd.paused = false;
 		snd.m_PlayState.m_lTotalSampleCount = 0;
 		this.startSeconds = seconds;
 		this.mode = mode;
@@ -191,84 +134,28 @@ export class Playback {
 		this.streaming = false;
 		this.send('flush');
 		if(!this.snd) return;
-		this.loopSequence = null;
 		this.snd.resetPlayback();
-		this.snd.m_PlayState.m_flags |= D.SONG_PAUSED;
+		this.snd.paused = true;
 	}
 	/** The song has reached its end. The rest of the audio is still played. */
 	private end(): void {
 		const snd = this.snd!;
 		this.mode = 'stopped';
-		this.loopSequence = null;
 		snd.resetPlayback();
-		snd.m_PlayState.m_flags |= D.SONG_PAUSED;
+		snd.paused = true;
 		this.onStateChange();
 	}
 
 	// ---------------------------------------------------------------- Notes
 
 	/** Plays a note independently of the song. Returns the channel that plays it, or -1. */
-	noteOn(note: number, { instr = 0, sample = 0, volume, channel = -1, offset = 0 }: PreviewOptions): number {
-		const { snd } = this;
-		if(!snd || !isNote(note)) return -1;
-		const s = snd.m_PlayState, free = snd.GetNNAChannel(D.CHANNELINDEX_INVALID);
-		const index = free !== D.CHANNELINDEX_INVALID ? free : snd.GetNumChannels(), chn = s.Chn[index];
-		if(!chn) return -1;
-		snd['StopOldNNA'](chn, index);
-		chn.Reset(ResetFlags.Total, snd, D.CHANNELINDEX_INVALID, D.CHN_MUTE);
-		chn.nNewNote = chn.nLastNote = note;
-		chn.nVolume = 256;
-		if(instr) {
-			chn.ResetEnvelopes();
-			snd.InstrumentChange(s, index, instr, false, true);
-		} else if(sample > 0 && sample <= snd.m_nSamples) {
-			const smp = snd.Samples[sample];
-			chn.pCurrentSample = smp.HasSampleData();
-			chn.pModInstrument = null;
-			chn.pModSample = smp;
-			chn.nFineTune = smp.nFineTune;
-			chn.nC5Speed = smp.nC5Speed;
-			chn.nLoopStart = smp.nLoopStart;
-			chn.nLoopEnd = smp.nLoopEnd;
-			chn.dwFlags = smp.uFlags & (D.CHN_SAMPLEFLAGS & ~D.CHN_MUTE);
-			chn.nPan = smp.uFlags & D.CHN_PANNING ? smp.nPan : 128;
-			chn.nInsVol = smp.nGlobalVol;
-		}
-		chn.nFadeOutVol = 0x10000;
-		chn.isPreviewNote = true;
-		chn.nMasterChn = channel + 1;
-		if(chn.dwFlags & D.CHN_ADLIB && chn.pModSample) snd.m_opl?.Patch(index, chn.pModSample.adlib);
-		snd.NoteChange(chn, note, false, true, true, index);
-		if(volume !== undefined) chn.nVolume = Math.min(volume, 256);
-		if(offset > 0 && chn.pModSample) {
-			chn.setPos(offset);
-			if(chn.nLoopEnd < offset) chn.nLength = chn.nLoopEnd = chn.pModSample.nLength;
-		}
-		// A previous note in the same channel may still be in the list of channels to be mixed.
-		const mixed = s.ChnMix.subarray(0, snd['m_nMixChannels']).filter(i => i !== index);
-		s.ChnMix.set(mixed);
-		snd['m_nMixChannels'] = mixed.length;
-		this.start();
+	noteOn(note: number, options: PreviewOptions): number {
+		const index = this.snd ? playNote(this.snd, note, options) : -1;
+		if(index >= 0) this.start();
 		return index;
 	}
-
 	/** Releases a note that has been started with {@link noteOn}. */
-	noteOff(note: number, index: number): void {
-		const { snd } = this, chn = snd?.m_PlayState.Chn[index];
-		if(!snd || !chn?.isPreviewNote || chn.nNewNote !== note || chn.dwFlags & D.CHN_KEYOFF) return;
-		snd.KeyOff(chn);
-		if(!snd.m_nInstruments || !chn.pModInstrument) {
-			chn.dwFlags &= ~(D.CHN_LOOP | D.CHN_PINGPONGFLAG);
-			// Without an envelope, the note would continue until the end of the sample.
-			chn.dwFlags |= D.CHN_NOTEFADE;
-			chn.nFadeOutVol = 0;
-		} else if(!chn.pModInstrument.nFadeOut) {
-			chn.nFadeOutVol = 0;
-		} else {
-			chn.dwFlags |= D.CHN_NOTEFADE;
-		}
-		if(chn.dwFlags & D.CHN_ADLIB) snd.m_opl?.NoteOff(index);
-	}
+	noteOff(note: number, index: number): void { if(this.snd) releaseNote(this.snd, note, index); }
 
 	// ---------------------------------------------------------------- Output
 
@@ -333,7 +220,7 @@ export class Playback {
 		const snd = this.snd!, block = new Float32Array(BLOCK_SIZE * 2);
 		for(let done = 0; done < BLOCK_SIZE;) {
 			const s = snd.m_PlayState, isNewTick = !s.m_nBufferCount;
-			if(!snd['prepareTick']()) {
+			if(!snd.prepareTick()) {
 				// A song that is stopped here can still have a preview note in the rest of the block.
 				this.end();
 				continue;
@@ -352,8 +239,7 @@ export class Playback {
 		}
 		this.silentFrames = isSilent ? this.silentFrames + BLOCK_SIZE : 0;
 		// Plugins may have a delay.
-		const isPaused = (snd.m_PlayState.m_flags & D.SONG_PAUSED) !== 0;
-		if(isPaused && this.silentFrames > SAMPLE_RATE * (snd.m_plugins.length ? 3 : 0.3)) {
+		if(snd.paused && this.silentFrames > SAMPLE_RATE * (snd.m_plugins.length ? 3 : 0.3)) {
 			this.streaming = false;
 			if(this.mode === 'row') this.end();
 		}
@@ -369,11 +255,10 @@ export class Playback {
 			vu[i * 2] = s.Chn[i].nLeftVU;
 			vu[i * 2 + 1] = s.Chn[i].nRightVU;
 		}
-		const isPaused = (s.m_flags & D.SONG_PAUSED) !== 0;
 		this.positions.push({
-			frame, vu, mode: isPaused && this.mode !== 'row' ? 'stopped' : this.mode, order: this.loopSequence ? this.loopOrder : s.m_nCurrentOrder, pattern: s.m_nPattern, row: s.m_nRow,
+			frame, vu, mode: snd.paused && this.mode !== 'row' ? 'stopped' : this.mode, order: s.m_nCurrentOrder, pattern: s.m_nPattern, row: s.m_nRow,
 			tick: s.m_nTickCount, ticksPerRow: s.TicksOnRow(), tempo: s.m_nMusicTempo / D.TEMPO_FRACT, speed: s.m_nMusicSpeed,
-			seconds: this.startSeconds + s.m_lTotalSampleCount / SAMPLE_RATE, voices: snd['m_nMixChannels'],
+			seconds: this.startSeconds + s.m_lTotalSampleCount / SAMPLE_RATE, voices: snd.m_nMixChannels,
 		});
 	}
 

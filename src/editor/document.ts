@@ -9,12 +9,17 @@ import { ModInstrument } from '../instrument.ts';
 import { setupMODPanning } from '../loaders/modtools.ts';
 import { type ModCommand, type Pattern } from '../modcommand.ts';
 import { Module, type ModuleOptions, SoundFile } from '../module.ts';
+import { MixPluginSlot } from '../mixplugin.ts';
+import { LFOPlugin } from '../plugins/lfo.ts';
+import type { PluginType } from '../plugins/manager.ts';
+import type { MixPlugin } from '../plugins/plugin.ts';
 import { ModSample } from '../sample.ts';
 import { convertInstrumentsToSamples, convertModule, convertSamplesToInstruments, saveModule, type SaveOptions } from '../savers/index.ts';
 import { type ModSpecifications, ModSpecs, specificationsOf } from '../specifications.ts';
 import { ModSequence } from '../sequence.ts';
 import { resizeTempoSwing } from '../temposwing.ts';
 import { clamp } from '../util.ts';
+import { savedCharset, withCharset } from './encoding.ts';
 import {
 	ALL_PARTS, cloneInstrument, clonePattern, cloneSample, cloneSequence, copyPatternProperties, copySample,
 	type EditOptions, type Part, stopNotes, UndoHistory, type UndoScope,
@@ -38,7 +43,7 @@ export function createSong(format: NewSongType, numChannels = NEW_SONG_CHANNELS[
 	const snd = new SoundFile(type, clamp(numChannels, specs.channelsMin, specs.channelsMax));
 	snd.formatType = specs.fileExtension;
 	snd.trackerName = 'OpenMPT';
-	snd.charset = type & (S3M | IT) ? 'cp437' : 'windows-1252';
+	snd.charset = savedCharset(type);
 	snd.m_SongFlags = D.SONG_LINEARSLIDES & specs.songFlags;
 	if(type === MPT) {
 		snd.m_nTempoMode = D.TempoMode.Modern;
@@ -101,6 +106,23 @@ export interface SequenceProperties {
 	restartPos: number;
 }
 
+export interface PluginProperties {
+	/** Display name */
+	name: string;
+	isMasterEffect: boolean;
+	isBypassed: boolean;
+	isDryMix: boolean;
+	isExpandedMix: boolean;
+	/** 0 = only the output of the plugin, 1 = only the unprocessed signal */
+	dryRatio: number;
+	/** 1 to 80; 10 = unchanged */
+	gain: number;
+	/** One of PluginMixMode */
+	mixMode: number;
+	/** Slot of the plugin that receives the output (starting at 0), or null for the master output */
+	outputPlugin: number | null;
+}
+
 export type ChangeListener = (changed: readonly Part[]) => void;
 
 /**
@@ -135,7 +157,9 @@ export class SongDocument {
 	get specs(): ModSpecifications { return specificationsOf(this.snd.m_nType); }
 	get order(): ModSequence { return this.snd.Order; }
 
-	save(options?: SaveOptions): Uint8Array { return saveModule(this.snd, options); }
+	save(options?: SaveOptions): Uint8Array {
+		return withCharset(this.snd, savedCharset(this.snd.GetBestSaveFormat()), () => saveModule(this.snd, options));
+	}
 	markSaved(): void { this.modified = false; }
 
 	// ---------------------------------------------------------------- Changes
@@ -145,9 +169,9 @@ export class SongDocument {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	}
-	private notify(changed: readonly Part[]): void {
+	private notify(changed: readonly Part[], isModified = true): void {
 		if(!changed.length) return;
-		this.modified = true;
+		if(isModified) this.modified = true;
 		if(changed.some(part => part === 'orders' || part === 'pattern:count')) this.snd.m_visitedRows.initialize();
 		for(const listener of this.listeners) listener(changed);
 	}
@@ -591,7 +615,10 @@ export class SongDocument {
 		return this.channelIndices().filter(chn => !used.has(chn));
 	}
 
-	setChannelProperties(chn: number, props: Partial<ModChannelSettings>, options?: EditOptions): void {
+	/** Whether channel colors are saved in the current format */
+	get hasChannelColors(): boolean { return (this.snd.m_nType & (XM | IT | MPT)) !== 0; }
+	/** Changes the given properties. The color is removed if it is null. */
+	setChannelProperties(chn: number, props: Omit<Partial<ModChannelSettings>, 'color'> & { color?: number | null }, options?: EditOptions): void {
 		const { snd } = this, settings = snd.ChnSettings[chn] ?? fail(`Channel ${chn + 1} does not exist.`);
 		this.edit('Channel Properties', 'channels', () => {
 			if(props.szName !== undefined) settings.szName = props.szName.slice(0, D.MAX_CHANNELNAME - 1);
@@ -602,6 +629,8 @@ export class SongDocument {
 			if(props.nVolume !== undefined) settings.nVolume = clamp(Math.round(props.nVolume), 0, 64);
 			if(props.nMixPlugin !== undefined) settings.nMixPlugin = clamp(props.nMixPlugin, 0, D.MAX_MIXPLUGINS);
 			if(props.dwFlags !== undefined) settings.dwFlags = props.dwFlags;
+			if(props.color === null) delete settings.color;
+			else if(props.color !== undefined) settings.color = props.color & 0xFFFFFF;
 		}, options);
 		const playing = snd.m_PlayState.Chn[chn];
 		if(props.nVolume !== undefined) playing.nGlobalVol = settings.nVolume;
@@ -614,13 +643,17 @@ export class SongDocument {
 	}
 	isChannelMuted(chn: number): boolean { return (this.snd.ChnSettings[chn].dwFlags & D.CHN_MUTE) !== 0; }
 	/** Muting is not part of the undo history. */
-	muteChannel(chn: number, mute: boolean): void {
-		const settings = this.snd.ChnSettings[chn];
-		if(!settings || this.isChannelMuted(chn) === mute) return;
-		settings.dwFlags = mute ? settings.dwFlags | D.CHN_MUTE : settings.dwFlags & ~D.CHN_MUTE;
-		this.applyMute(chn);
+	muteChannel(chn: number, mute: boolean): void { this.muteChannels(i => (i === chn ? mute : this.isChannelMuted(i))); }
+	/** Mutes the channels for which the function returns true, and unmutes all others. */
+	muteChannels(isMuted: (chn: number) => boolean): void {
+		const changed = this.channelIndices().filter(chn => this.isChannelMuted(chn) !== isMuted(chn));
+		if(!changed.length) return;
+		for(const chn of changed) {
+			this.snd.ChnSettings[chn].dwFlags ^= D.CHN_MUTE;
+			this.applyMute(chn);
+		}
 		// The other formats don't save the state.
-		if(this.snd.m_nType & (S3M | IT | MPT)) this.modified = true;
+		this.notify(['channels'], (this.snd.m_nType & (S3M | IT | MPT)) !== 0);
 	}
 	private applyMute(chn: number): void {
 		const mute = this.isChannelMuted(chn);
@@ -634,7 +667,7 @@ export class SongDocument {
 	/** Mutes all other channels, or unmutes everything if this is already the case. */
 	soloChannel(chn: number): void {
 		const isSolo = this.channelIndices().every(i => this.isChannelMuted(i) === (i !== chn));
-		for(const i of this.channelIndices()) this.muteChannel(i, !isSolo && i !== chn);
+		this.muteChannels(i => !isSolo && i !== chn);
 	}
 
 	// ---------------------------------------------------------------- Samples
@@ -805,6 +838,53 @@ export class SongDocument {
 
 	// ---------------------------------------------------------------- Plugins
 
+	/** Puts a plugin into a slot (starting at 0). The routing of a previous one is kept. */
+	setPlugin(slot: number, type: PluginType): void {
+		const { snd, specs } = this;
+		if(!specs.supportsPlugins) fail(`The ${this.formatName} format does not support plugins.`);
+		if(!(slot >= 0 && slot < D.MAX_MIXPLUGINS)) fail(`Plugin slots must be between 1 and ${D.MAX_MIXPLUGINS}.`);
+		this.edit('Insert Plugin', 'song', () => {
+			while(snd.m_MixPlugins.length <= slot) snd.m_MixPlugins.push(null);
+			const old = snd.m_MixPlugins[slot], plug = new MixPluginSlot();
+			if(old) Object.assign(plug, { routingFlags: old.routingFlags, outputRouting: old.outputRouting, mixMode: old.mixMode, dryRatio: old.dryRatio });
+			Object.assign(plug, { pluginId1: type.id1, pluginId2: type.id2, name: type.name, libraryName: type.name, gain: old?.gain || 10 });
+			snd.m_MixPlugins[slot] = plug;
+			snd.createPlugins();
+			plug.pluginData = snd.m_plugins[slot]!.saveParameters();
+		});
+	}
+	setPluginProperties(slot: number, props: Partial<PluginProperties>, options?: EditOptions): void {
+		const { snd } = this, plug = snd.m_MixPlugins[slot] ?? fail(`There is no plugin in slot ${slot + 1}.`);
+		const { outputPlugin: output } = props;
+		if(output !== undefined && output !== null && (output <= slot || output >= D.MAX_MIXPLUGINS)) fail('The output can only be sent to a plugin in a later slot.');
+		this.edit('Plugin Properties', 'song', () => {
+			Object.assign(plug, props);
+			plug.name = plug.name.slice(0, 31);
+			plug.gain = clamp(Math.round(plug.gain), 1, 80);
+			plug.dryRatio = clamp(plug.dryRatio, 0, 1);
+			const plugin = snd.m_plugins[slot];
+			if(props.dryRatio !== undefined) plugin?.setDryRatio(plug.dryRatio);
+			plugin?.recalculateGain();
+		}, options);
+	}
+	/** Runs a function that changes a plugin, and stores its parameters in the module. */
+	private editPlugin(slot: number, fn: (plugin: MixPlugin) => void, options?: EditOptions): void {
+		const plugin = this.snd.m_plugins[slot] ?? fail(`There is no known plugin in slot ${slot + 1}.`);
+		this.edit('Plugin Parameter', 'song', () => {
+			fn(plugin);
+			this.snd.m_MixPlugins[slot]!.pluginData = plugin.saveParameters();
+		}, options);
+	}
+	/** `value` is between 0 and 1. */
+	setPluginParameter(slot: number, index: number, value: number, options?: EditOptions): void {
+		this.editPlugin(slot, plugin => plugin.setParameter(index, value), options);
+	}
+	/** Selects the parameter of the output plugin that is controlled by an LFO; null = none. */
+	setLfoTarget(slot: number, index: number | null): void {
+		if(!(this.snd.m_plugins[slot] instanceof LFOPlugin)) fail(`There is no LFO in slot ${slot + 1}.`);
+		this.editPlugin(slot, plugin => { (plugin as LFOPlugin).targetParameter = index; });
+	}
+
 	/** Removes plugins and redirects everything that has been sent to them to the master output. */
 	removePlugins(slots: readonly number[]): void {
 		const { snd } = this;
@@ -814,7 +894,7 @@ export class SongDocument {
 				for(const plug of snd.m_MixPlugins) if(plug?.outputPlugin === slot) plug.outputPlugin = null;
 			}
 			while(snd.m_MixPlugins.length && !snd.m_MixPlugins[snd.m_MixPlugins.length - 1]) snd.m_MixPlugins.pop();
-			snd['createPlugins']();
+			snd.createPlugins();
 		});
 	}
 }
