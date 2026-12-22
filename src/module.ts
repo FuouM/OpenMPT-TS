@@ -86,6 +86,8 @@ export interface ModuleMetadata {
 	format: string;
 	/** Program that wrote the file, as far as it is known. */
 	tracker: string;
+	/** File extension of the compression or package format around the module, or empty. */
+	container: string;
 	title: string;
 	artist: string;
 	message: string;
@@ -185,7 +187,7 @@ export class Module {
 	get metadata(): ModuleMetadata {
 		const snd = this.soundFile, text = (s: string): string => decodeText(s, snd.charset);
 		return {
-			type: snd.formatType, format: snd.formatName, tracker: snd.trackerName,
+			type: snd.formatType, format: snd.formatName, tracker: snd.trackerName, container: snd.containerType,
 			title: text(snd.m_songName), artist: snd.m_songArtist, message: text(snd.m_songMessage),
 		};
 	}

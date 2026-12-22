@@ -16,8 +16,10 @@ import type { ModSequence } from '../sequence.ts';
 import { hasCommand, type ModSpecifications, specificationsOf } from '../specifications.ts';
 import { clamp, muldivr, toInt8 } from '../util.ts';
 import { convertCommand } from './commands.ts';
+import type { SaveFormat } from './index.ts';
 
 const { MOD_TYPE_MOD: MOD, MOD_TYPE_S3M: S3M, MOD_TYPE_XM: XM, MOD_TYPE_IT: IT, MOD_TYPE_MPT: MPT } = D;
+const TYPES: Readonly<Record<SaveFormat, number>> = { mod: MOD, s3m: S3M, xm: XM, it: IT, mptm: MPT };
 
 const WARNINGS = {
 	// Pattern warnings
@@ -559,11 +561,12 @@ function globalVolumeToPattern(snd: SoundFile, specs: ModSpecifications): boolea
 }
 
 /**
- * Converts a module in place to MOD_TYPE_MOD, S3M, XM, IT or MPT, replacing features that the new format lacks as far as possible
+ * Converts a module in place to MOD, S3M, XM, IT or MPTM (given by name or as MOD_TYPE_ constant), replacing features that the new format lacks as far as possible
  * (CModDoc::ChangeModType). Modules of any other type are first treated as the format that is closest to them.
  * Playback starts from the beginning afterwards. Returns warnings about features that got lost.
  */
-export function convertModule(snd: SoundFile, newType: number): string[] {
+export function convertModule(snd: SoundFile, format: number | SaveFormat): string[] {
+	const newType = typeof format === 'string' ? TYPES[format] : format;
 	if(![MOD, S3M, XM, IT, MPT].includes(newType)) throw new RangeError('Modules cannot be converted to this format');
 	const oldType = snd.GetBestSaveFormat();
 	snd.resetPlayback();

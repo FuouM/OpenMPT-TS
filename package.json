@@ -1,7 +1,7 @@
 {
   "name": "openmpt-ts",
   "version": "0.1.0",
-  "description": "TypeScript port of the OpenMPT / libopenmpt module playback engine (MOD, S3M, XM, IT)",
+  "description": "TypeScript port of OpenMPT / libopenmpt: plays, converts and saves tracker modules",
   "license": "BSD-3-Clause",
   "type": "module",
   "engines": {

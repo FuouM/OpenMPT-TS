@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { type Interpolation, Module } from '../src/index.ts';
 
 interface Reference {
-	file: string; rate: number; filter: 1 | 2 | 4 | 8; separation: number; repeat: number;
+	file: string; rate: number; filter: 1 | 2 | 4 | 8; separation: number; repeat: number; seconds?: number;
 	type: string; tracker: string; frames: number; sha256: string;
 }
 
@@ -26,7 +26,7 @@ for(const ref of references) {
 		const hash = createHash('sha256');
 		let frames = 0;
 		// The block size matters for the last bits: the engine mixes in blocks and can end one early.
-		for(let left = 8 * ref.rate; left > 0;) {
+		for(let left = (ref.seconds ?? 8) * ref.rate; left > 0;) {
 			const chunk = mod.read(Math.min(left, 4096));
 			if(!chunk.length) break;
 			hash.update(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
