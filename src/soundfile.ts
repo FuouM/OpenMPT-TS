@@ -23,9 +23,6 @@ import { resizeTempoSwing } from './temposwing.ts';
 import { TuningCollection } from './tuning.ts';
 import { clamp, muldiv } from './util.ts';
 
-/** Tick count that makes the player advance to the next row (upstream: TICKS_ROW_FINISHED). */
-const TICKS_ROW_FINISHED = 0xFFFFFFFE;
-
 export interface FormatSpecs {
 	readonly patternsMax: number;
 	readonly ordersMax: number;
@@ -148,11 +145,14 @@ export class SoundFileBase {
 	/** Amiga model used for playing Amiga modules, one of {@link AmigaFilter}. Call InitAmigaResampler() after changing it during playback. */
 	emulateAmiga: number = AmigaFilter.Off;
 	m_PlayState = new PlayState();
+	/** While seeking, the state before seeking. Some effects look at its speed, tempo and flags instead of those at the evaluated position. */
+	stateBeforeSeek: PlayState | null = null;
+	protected get livePlayState(): PlayState { return this.stateBeforeSeek ?? this.m_PlayState; }
 	/** Number of additional times the song is played after it ended; -1 repeats forever. */
 	m_nRepeatCount = 0;
 	m_visitedRows = new RowVisitor(this);
-	/** While set, playback must not modify the module (used for measuring the duration). */
-	protected m_dryRun = false;
+	/** Files of old OpenMPT versions do not use IT's initial note memory, except when playing from the start without seeking. */
+	private keepsInitialNote = false;
 	private prng = 0x2545F491;
 
 	constructor(type: number, numChannels: number) {
@@ -372,7 +372,9 @@ export class SoundFileBase {
 			if(order.restartPos >= order.length) order.restartPos = 0;
 		}
 		this.m_MixPlugins.forEach((plug, i) => plug?.sanitize(i));
+		const initialNote = this.m_playBehaviour[D.kITInitialNoteMemory];
 		if(this.m_dwLastSavedWithVersion) upgrade();
+		this.keepsInitialNote = initialNote !== 0 && !this.m_playBehaviour[D.kITInitialNoteMemory];
 		this.SetMixLevels(this.m_nMixLevels);
 		this.createPlugins();
 		this.ResetPlayPos();
@@ -381,7 +383,10 @@ export class SoundFileBase {
 	/** Rewinds to the start of the song. */
 	ResetPlayPos(): void {
 		const s = this.m_PlayState;
-		s.Chn.forEach((chn, i) => chn.Reset(ResetFlags.SetPosFull, this, i, D.CHN_SYNCMUTE));
+		s.Chn.forEach((chn, i) => {
+			chn.Reset(ResetFlags.SetPosFull, this, i, D.CHN_SYNCMUTE);
+			if(this.keepsInitialNote) chn.nNote = chn.nNewNote = D.NOTE_MIN;
+		});
 		this.m_visitedRows.initialize();
 		s.m_flags &= ~(D.SONG_FADINGSONG | D.SONG_ENDREACHED);
 		s.m_nGlobalVolume = this.m_nDefaultGlobalVolume;
@@ -390,10 +395,8 @@ export class SoundFileBase {
 		s.m_nCurrentRowsPerBeat = this.m_nDefaultRowsPerBeat;
 		s.m_nCurrentRowsPerMeasure = this.m_nDefaultRowsPerMeasure;
 		s.ResetGlobalVolumeRamping();
-		s.m_nCurrentOrder = s.m_nNextOrder = 0;
-		s.m_nRow = s.m_nNextRow = 0;
-		s.m_nPattern = 0;
-		s.m_nTickCount = TICKS_ROW_FINISHED;
+		s.m_nNextOrder = s.m_nNextRow = 0;
+		s.m_nTickCount = D.TICKS_ROW_FINISHED;
 		s.m_nBufferCount = 0;
 		s.m_dBufferDiff = 0;
 		s.m_nPatternDelay = s.m_nFrameDelay = 0;
@@ -401,6 +404,42 @@ export class SoundFileBase {
 		s.m_lTotalSampleCount = 0;
 		s.m_lastMovedChannel = D.CHANNELINDEX_INVALID;
 		s.m_globalScriptState.Initialize(this);
+	}
+
+	/** Jumps to the start of an order item, without calculating the playback state at that position. */
+	SetCurrentOrder(ord: number): void {
+		while(ord < this.Order.length && !this.isPattern(this.Order.at(ord))) ord++;
+		if(ord >= this.Order.length) return;
+		const s = this.m_PlayState;
+		for(const chn of s.Chn) {
+			chn.nPeriod = 0;
+			chn.nNote = D.NOTE_NONE;
+			chn.nPortamentoDest = 0;
+			chn.nCommand = 0;
+			chn.nPatternLoopCount = 0;
+			chn.nPatternLoop = 0;
+			chn.nVibratoPos = chn.nTremoloPos = chn.nPanbrelloPos = 0;
+			// IT compatibility 15. Retrigger
+			if(this.m_playBehaviour[D.kITRetrigger]) {
+				chn.nRetrigCount = 0;
+				chn.nRetrigParam = 1;
+			}
+			chn.nTremorCount = 0;
+		}
+		if(!ord) {
+			this.ResetPlayPos();
+			return;
+		}
+		s.m_nNextOrder = ord;
+		s.m_nRow = s.m_nNextRow = 0;
+		s.m_nPattern = 0;
+		s.m_nTickCount = D.TICKS_ROW_FINISHED;
+		s.m_nBufferCount = 0;
+		s.m_dBufferDiff = 0;
+		s.m_nPatternDelay = s.m_nFrameDelay = 0;
+		s.m_nextPatStartRow = 0;
+		s.m_globalScriptState.Initialize(this);
+		s.m_flags &= ~(D.SONG_FADINGSONG | D.SONG_ENDREACHED);
 	}
 
 	/** Upper tempo limit for tempo commands, in BPM. */

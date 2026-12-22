@@ -6,6 +6,7 @@
 import * as D from '../defs.ts';
 import { ModInstrument } from '../instrument.ts';
 import { Event, type SynthEvent } from '../instrumentsynth.ts';
+import { AdjustMode } from '../length.ts';
 import { ModCommand } from '../modcommand.ts';
 import type { SoundFile } from '../module.ts';
 import { clamp, FileReader, spacePadded } from '../util.ts';
@@ -341,11 +342,11 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 
 	// Fix VBlank MODs. Arbitrary threshold: 8 minutes.
 	if((isMdKd || magic === 'M!K!') && hasTempoCommands && !definitelyCIA) {
-		const ciaTime = snd.measureDuration();
-		if(ciaTime >= 480) {
+		const [{ duration }] = snd.GetLength(AdjustMode.None);
+		if(duration >= 480) {
 			behaviour[D.kMODVBlankTiming] = 1;
 			// If the song is even longer with VBlank timing, it was not meant to be used.
-			if(snd.measureDuration() >= ciaTime) behaviour[D.kMODVBlankTiming] = 0;
+			if(snd.GetLength(AdjustMode.None, { mode: 'seconds', seconds: duration })[0].targetReached) behaviour[D.kMODVBlankTiming] = 0;
 			else info.tracker = 'ProTracker (VBlank)';
 		}
 	}

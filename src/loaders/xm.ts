@@ -4,6 +4,7 @@
 // TypeScript port of soundlib/Load_xm.cpp and soundlib/XMTools.cpp.
 
 import { decodeText } from '../charset.ts';
+import { VorbisDecoder } from '../codecs/vorbis.ts';
 import * as D from '../defs.ts';
 import { type InstrumentEnvelope, ModInstrument } from '../instrument.ts';
 import { ModCommand } from '../modcommand.ts';
@@ -11,6 +12,7 @@ import type { SoundFile } from '../module.ts';
 import { ModSample } from '../sample.ts';
 import { clamp, FileReader, spacePadded, toInt8 } from '../util.ts';
 import { loadExtendedInstrumentProperties, loadExtendedSongProperties, loadMixPlugins, readMessage, readName } from './extensions.ts';
+import { readVorbisWaveform } from './lossy.ts';
 import { convertModCommand } from './modtools.ts';
 import { encodedSize, readSample, type SampleFormat } from './sampleio.ts';
 import type { ModuleFactory } from './types.ts';
@@ -196,7 +198,7 @@ function isOggStream(file: FileReader): boolean {
 		const checksum = file.u32(), numSegments = file.u8();
 		if(!file.canRead(numSegments)) return false;
 		if(!file.skip(file.bytes(numSegments).reduce((a, b) => a + b, 0))) return false;
-		const page = file.data.slice(start, file.position);
+		const page = new Uint8Array(file.data.subarray(start, file.position));
 		page.fill(0, 22, 26);
 		if(oggCRC(page) !== checksum) return false;
 	}
@@ -425,6 +427,12 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 				if(isOggStream(chunk.sub(4))) {
 					// OggMod: the size of the uncompressed sample is followed by a Vorbis stream.
 					isOXM = true;
+					const { bits, stereo } = sampleFormats[s], size = chunk.u32();
+					smp.setFlag(D.CHN_16BIT, bits >= 16);
+					smp.setFlag(D.CHN_STEREO, stereo);
+					smp.nLength = size >>> ((smp.is16Bit ? 1 : 0) + (stereo ? 1 : 0));
+					const decoder = VorbisDecoder.open(chunk.data.subarray(4));
+					if(decoder) readVorbisWaveform(smp, decoder);
 				} else {
 					readSample(smp, chunk, sampleFormats[s]);
 				}

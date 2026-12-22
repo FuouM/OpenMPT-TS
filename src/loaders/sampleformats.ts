@@ -8,11 +8,12 @@ import * as D from '../defs.ts';
 import { ModSample } from '../sample.ts';
 import { clamp, FileReader, nullTerminated, roundHalfAway, spacePadded, toInt16 } from '../util.ts';
 import { readSampleHeader } from './it.ts';
+import { readMP3Sample, readMP3Waveform, readVorbisSample } from './lossy.ts';
 import { convertS3MSample, readS3MSampleHeader, s3mSampleFormat } from './s3m.ts';
 import { readSample, type SampleFormat } from './sampleio.ts';
 import {
 	ChunkList, convertCodePage, readIFFChunks, readRIFFChunks, setSampleName, unpackIMAADPCM,
-	WAV_ALAW, WAV_FLOAT, WAV_IMA_ADPCM, WAV_PCM, WAV_ULAW, WAVReader,
+	WAV_ALAW, WAV_FLOAT, WAV_IMA_ADPCM, WAV_MP3, WAV_PCM, WAV_ULAW, WAVReader,
 } from './wavtools.ts';
 
 /** Bit depth of the container */
@@ -23,11 +24,10 @@ function setNameFromTags(smp: ModSample, charset: Charset, title: string, artist
 	setSampleName(smp, encodeText(artist ? `${title} (by ${artist})` : title, charset));
 }
 
-/** WAV, except for files that contain MP3 data. */
 export function readWAVSample(data: Uint8Array, charset: Charset, mayNormalize = false): ModSample | null {
 	const wav = new WAVReader(data), { format, bitsPerSample, numChannels } = wav;
-	if(!wav.isValid || !numChannels || numChannels > 2 || !bitsPerSample || bitsPerSample > 64 || (bitsPerSample < 32 && format === WAV_FLOAT)
-		|| ![WAV_PCM, WAV_FLOAT, WAV_IMA_ADPCM, WAV_ALAW, WAV_ULAW].includes(format)) return null;
+	if(!wav.isValid || !numChannels || numChannels > 2 || (!bitsPerSample && format !== WAV_MP3) || bitsPerSample > 64 || (bitsPerSample < 32 && format === WAV_FLOAT)
+		|| ![WAV_PCM, WAV_FLOAT, WAV_IMA_ADPCM, WAV_MP3, WAV_ALAW, WAV_ULAW].includes(format)) return null;
 
 	const smp = new ModSample();
 	smp.nLength = wav.sampleLength;
@@ -41,6 +41,8 @@ export function readWAVSample(data: Uint8Array, charset: Charset, mayNormalize =
 		smp.uFlags |= D.CHN_16BIT | (stereo ? D.CHN_STEREO : 0);
 		if(!smp.allocate()) return null;
 		unpackIMAADPCM(smp, wav.sampleData, wav.blockAlign);
+	} else if(format === WAV_MP3) {
+		if(!readMP3Waveform(smp, wav.sampleData.data)) return null;
 	} else if(isFrame32 && wav.mayBeCoolEdit16_8 && bitsPerSample === 32) {
 		// "16.8 float" of Cool Edit: The file claims to contain 32-bit integers, but these are floating point numbers with a full scale of 2^15.
 		readSample(smp, wav.sampleData, { ...base, bits: 32, encoding: 'float', fullScale: 0x8000 });
@@ -433,5 +435,7 @@ export function readSampleFromFile(data: Uint8Array, charset: Charset, mayNormal
 		?? readS3ISample(data)
 		?? readSBISample(data)
 		?? readAUSample(data, charset, mayNormalize)
-		?? readBRRSample(data);
+		?? readBRRSample(data)
+		?? readVorbisSample(data)
+		?? readMP3Sample(data);
 }

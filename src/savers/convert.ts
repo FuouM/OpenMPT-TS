@@ -7,10 +7,10 @@
 import { defaultPlayBehaviour, supportedPlayBehaviour } from '../behaviour.ts';
 import * as D from '../defs.ts';
 import { type InstrumentEnvelope, ModInstrument } from '../instrument.ts';
+import { AdjustMode } from '../length.ts';
 import { setupMODPanning } from '../loaders/modtools.ts';
 import { ModCommand, type Pattern } from '../modcommand.ts';
 import type { SoundFile } from '../module.ts';
-import { RowVisitor } from '../rowvisitor.ts';
 import type { ModSample } from '../sample.ts';
 import type { ModSequence } from '../sequence.ts';
 import { hasCommand, type ModSpecifications, specificationsOf } from '../specifications.ts';
@@ -56,9 +56,6 @@ const WARNINGS = {
 	fractionalTempo: 'Fractional tempo is not supported by the new format.',
 } as const;
 type Warnings = Set<keyof typeof WARNINGS>;
-
-/** Song position limit when searching the ends of the subsongs. */
-const MAX_SUBSONG_SECONDS = 24 * 60 * 60;
 
 /** Translates sample properties between two formats (ModSample::Convert). */
 export function convertSample(smp: ModSample, fromType: number, toType: number): void {
@@ -230,96 +227,6 @@ function limitEnvelope(env: InstrumentEnvelope, specs: ModSpecifications, warnin
 
 // ---------------------------------------------------------------- Order lists
 
-interface SubSong {
-	startOrder: number;
-	startRow: number;
-	/** Last row before the song repeats, or -1 */
-	endOrder: number;
-	endRow: number;
-}
-
-class SubSongVisitor extends RowVisitor {
-	readonly playedOrders = new Set<number>();
-	lastOrder = -1;
-	lastRow = -1;
-	private readonly numChannels: number;
-	private initialized = false;
-	private rowsInLoops = 0;
-	private maxRowsInLoops = 32768;
-
-	constructor(snd: SoundFile) {
-		super(snd);
-		this.numChannels = snd.GetNumChannels();
-	}
-	override initialize(): void {
-		if(this.initialized) return;
-		super.initialize();
-		this.initialized = true;
-	}
-	override visit(ord: number, row: number, channels: Parameters<RowVisitor['visit']>[2], ignoreRow: boolean): boolean {
-		// Nested pattern loops can take almost forever, so give up at some point, and earlier in every further subsong.
-		const tooComplex = this.rowsInLoops >= this.maxRowsInLoops;
-		if(tooComplex) {
-			if(this.maxRowsInLoops > 256) this.maxRowsInLoops >>= 1;
-			this.rowsInLoops = 0;
-		}
-		if(super.visit(ord, row, channels, ignoreRow)) return true;
-		if(ignoreRow || channels.some((chn, i) => i < this.numChannels && chn.nPatternLoopCount)) this.rowsInLoops++;
-		this.playedOrders.add(ord);
-		if(tooComplex) return true;
-		this.lastOrder = ord;
-		this.lastRow = row;
-		return false;
-	}
-	/** Finds the order that is played after skipping separators. Returns false if the song ends there. */
-	skipSeparators(snd: SoundFile, order: ModSequence): boolean {
-		const state = snd.m_PlayState, restart = order.restartPos;
-		for(let ord = state.m_nNextOrder;; ord++) {
-			while(order.at(ord) >= snd.Patterns.length) {
-				if(order.at(ord) === D.PATTERNINDEX_INVALID) {
-					if(ord === restart) return false;
-					ord = restart;
-				} else {
-					ord++;
-				}
-				if(!snd.isPattern(order.at(ord)) && super.visit(ord, 0, state.Chn, false)) return false;
-			}
-			if(snd.isPattern(order.at(ord))) {
-				state.m_nNextOrder = ord;
-				return true;
-			}
-			if(ord === restart) return false;
-		}
-	}
-}
-
-/** Plays all parts of a sequence. The next subsong always starts at the first pattern that has not been played yet. */
-function findSubSongs(snd: SoundFile, sequence: ModSequence): SubSong[] {
-	const result: SubSong[] = [], current = snd.currentSequence;
-	snd.currentSequence = snd.Sequences.indexOf(sequence);
-	snd.withFreshState(() => {
-		const visitor = new SubSongVisitor(snd), length = sequence.lengthTailTrimmed();
-		snd.m_visitedRows = visitor;
-		for(let ord = 0; ord < length; ord++) {
-			if(!snd.isPattern(sequence.at(ord)) || visitor.playedOrders.has(ord)) continue;
-			snd.ResetPlayPos();
-			snd.m_PlayState.m_nCurrentOrder = snd.m_PlayState.m_nNextOrder = ord;
-			visitor.lastOrder = visitor.lastRow = -1;
-			let remaining = MAX_SUBSONG_SECONDS * snd.m_nMixingFreq;
-			while(remaining > 0) {
-				const state = snd.m_PlayState;
-				if(state.m_nTickCount + 1 >= state.TicksOnRow() && !visitor.skipSeparators(snd, sequence)) break;
-				const frames = snd['processTickOnly']();
-				if(!frames) break;
-				remaining -= frames;
-			}
-			result.push({ startOrder: ord, startRow: 0, endOrder: visitor.lastOrder, endRow: visitor.lastRow });
-		}
-	});
-	snd.currentSequence = current;
-	return result;
-}
-
 /** Copies a pattern to the first free slot. Returns its index, or PATTERNINDEX_INVALID if `patternsMax` does not permit it. */
 function duplicatePattern(snd: SoundFile, pat: number, patternsMax = D.PATTERNINDEX_INVALID): number {
 	const free = snd.Patterns.indexOf(null);
@@ -349,8 +256,8 @@ function ensureUnique(snd: SoundFile, order: ModSequence, ord: number): Pattern 
 function writeGlobalsToPattern(snd: SoundFile, order: ModSequence, writeTempo: boolean): boolean {
 	let result = true;
 	const options = { retryRow: 'next', module: snd } as const;
-	for(const { startOrder, startRow, endOrder, endRow } of findSubSongs(snd, order)) {
-		if(endOrder >= 0) {
+	for(const { startOrder, startRow, endOrder, endRow } of snd.GetLength(AdjustMode.None, { mode: 'allSubsongs', sequence: snd.Sequences.indexOf(order) })) {
+		if(endOrder !== D.ORDERINDEX_INVALID) {
 			result = order.restartPos <= 0xFF
 				&& (ensureUnique(snd, order, endOrder)?.writeEffect(endRow, D.CMD_POSITIONJUMP, order.restartPos, options) ?? false)
 				&& result;
@@ -367,7 +274,7 @@ function writeGlobalsToPattern(snd: SoundFile, order: ModSequence, writeTempo: b
 }
 
 /** Appends all other sequences to the first one. */
-function mergeSequences(snd: SoundFile, specs: ModSpecifications, warnings: Warnings): void {
+export function mergeSequences(snd: SoundFile, specs: ModSpecifications, warnings: Warnings): void {
 	const { Sequences } = snd, first = Sequences[0];
 	first.shrink();
 	/** Sequence that a pattern has been adapted to */

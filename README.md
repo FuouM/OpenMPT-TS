@@ -25,6 +25,11 @@ writeFileSync('excerpt.wav', encodeWav(samples, mod.sampleRate));
 | `interpolation` | `'sinc'` | `'nearest'`, `'linear'`, `'cubic'` or `'sinc'` |
 | `stereoSeparation` | 100 | Percent, 0 (mono) to 200 |
 | `repeatCount` | 0 | Repetitions after the first pass, -1 for endless |
+| `dsp` | none | Effects on the output: `surround`, `megaBass`, `equalizer`, `automaticGainControl`, `bitCrush`, `reverb` |
+
+Some modules contain several songs. `mod.subsongs` lists them, and `mod.selectSubsong(index)` switches between them
+(-1 plays all of them in a row). `duration` and `seek` refer to the selected one. `mod.seekTo(order, row)` jumps to a
+position in the order list.
 
 `mod.soundFile` gives access to the engine itself, including patterns, samples and instruments.
 The library only needs standard JavaScript, so it also runs in browsers; Web Audio output is up to the application.
@@ -43,8 +48,8 @@ libopenmpt with its default settings and the same block size. `npm test` checks 
 There is one known deviation: filter coefficients are calculated with `Math.pow`, which can round differently than
 `powf` of the C library in use. In rare cases, filtered IT notes then differ by about 10<sup>-6</sup> of full scale.
 
-Seeking deliberately differs from libopenmpt: everything before the target is simulated, so that all notes
-sound as they would in continuous playback.
+Seeking works like in libopenmpt, too: it calculates the effects and sample positions up to the target instead of
+playing everything, so notes that are already sounding there can differ from continuous playback.
 
 ## Not ported
 
@@ -52,7 +57,7 @@ sound as they would in continuous playback.
 - All other module formats, including MPTM and its custom tunings, and compressed containers (such as MO3 or zipped modules)
 - Plugins, AdLib/OPL instruments, MIDI output
 - Compressed samples other than IT and ADPCM compression (such as Ogg Vorbis)
-- The Amiga resampler, equalizer, reverb and other DSP effects
+- The Amiga resampler
 
 ## Development
 

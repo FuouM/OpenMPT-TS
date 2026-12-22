@@ -218,7 +218,7 @@ export function loadExtendedSongProperties(snd: SoundFile, file: FileReader, ign
 }
 
 /** Reads the plugin settings of a slot. The size of the settings that all plugins have in common is not stored in the file. */
-function readMixPluginChunk(file: FileReader, plugin: MixPluginSlot): void {
+export function readMixPluginChunk(file: FileReader, plugin: MixPluginSlot): void {
 	const info = file.canRead(128) ? file.chunk(128) : new FileReader(new Uint8Array(128));
 	plugin.pluginId1 = info.i32();
 	plugin.pluginId2 = info.i32();

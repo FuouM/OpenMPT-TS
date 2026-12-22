@@ -3,19 +3,22 @@
 // BSD-3-Clause, see LICENSE.
 // TypeScript port of soundlib/Sndmix.cpp: row and tick processing, envelopes, modulation and rendering.
 
-import { type ModChannel, PlayState } from './channel.ts';
+import { type ModChannel, PlayState, ResetFlags } from './channel.ts';
 import * as D from './defs.ts';
+import { type DspOptions, MasterDsp } from './dsp/masterdsp.ts';
+import { type Reverb, reverbTypes } from './dsp/reverb.ts';
 import { EffectsEngine, MIDI_NOTE_ARPEGGIO, XM2MODFineTune } from './effects.ts';
 import { isNote, type ModCommand } from './modcommand.ts';
 import { applyStereoSeparation, fillOffset, mixChannel } from './mixer.ts';
 import type { OPL } from './opl.ts';
 import { AmigaFilter } from './paula.ts';
 import { processPlugins } from './plugins/chain.ts';
-import { RowVisitor } from './rowvisitor.ts';
 import * as T from './tables.ts';
 import { clamp, idiv, muldiv, muldivr, saturateRoundUint32, toInt8 } from './util.ts';
 
 const PRE_AMP_TABLE = [0x60, 0x60, 0x60, 0x70, 0x80, 0x88, 0x90, 0x98, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xB4, 0xB8, 0xBC];
+/** Used instead if automatic gain control is enabled */
+const PRE_AMP_AGC_TABLE = [0x60, 0x60, 0x60, 0x64, 0x68, 0x70, 0x78, 0x80, 0x84, 0x88, 0x8C, 0x90, 0x92, 0x94, 0x96, 0x98];
 /** Default pre-amplification of the mixer. */
 const MIXER_PRE_AMP = 128;
 const VOLUME_RAMP_UP_MICROSECONDS = 363;
@@ -40,6 +43,7 @@ export class Player extends EffectsEngine {
 	/** Pitch modulation of the current channel if its instrument uses a custom tuning. */
 	private vibratoFactor = 1;
 	private arpeggioSteps = 0;
+	private masterDsp: MasterDsp | null = null;
 	/** Set by the mixer */
 	channelMixed = false;
 	/** Whether any channel was audible in the current render call (upstream: m_nMixStat) */
@@ -61,9 +65,10 @@ export class Player extends EffectsEngine {
 		while(rendered < count) {
 			if(!this.prepareTick()) break;
 			const chunk = Math.min(D.MIXBUFFERSIZE, state.m_nBufferCount, count - rendered);
-			this.createStereoMix(chunk, true);
+			this.createStereoMix(chunk);
 			if(this.m_PlayConfig.globalVolumeAppliesToMaster) this.ProcessGlobalVolume(chunk);
 			if(this.stereoSeparation !== 128) applyStereoSeparation(this.mixBuffer, chunk, this.stereoSeparation);
+			this.masterDsp?.process(this.mixBuffer, chunk);
 			for(let i = 0, o = rendered * 2; i < chunk * 2; i++, o++) out[o] = Math.fround(this.mixBuffer[i]) / D.MIXING_SCALEF;
 			rendered += chunk;
 			state.m_nBufferCount -= chunk;
@@ -72,37 +77,34 @@ export class Player extends EffectsEngine {
 		return rendered;
 	}
 
+	override SetMixingFreq(freq: number): void {
+		super.SetMixingFreq(freq);
+		this.reverb = null;
+		this.masterDsp?.initialize(freq);
+	}
+
+	/** Enables the given effects on the output and disables all others. */
+	setDsp(options: DspOptions): void {
+		const { reverb, ...others } = options;
+		if(reverb?.type !== undefined && !reverbTypes[reverb.type]) throw new RangeError(`Invalid reverb type: ${reverb.type}`);
+		this.masterDsp = Object.values(others).some(Boolean) ? new MasterDsp(options, this.m_nMixingFreq) : null;
+		this.reverbAllChannels = reverb !== undefined;
+		this.reverbSettings = { depth: reverb?.depth ?? 8, type: reverb?.type ?? 0 };
+		this.reverb = null;
+	}
+
 	/** Clears all playback state, including the sound of the current notes, and returns to the start of the song. */
 	resetPlayback(): void {
 		this.restoreSamples();
 		this.m_PlayState = new PlayState();
 		this.m_nMixChannels = 0;
 		this.m_dryLOfsVol = this.m_dryROfsVol = 0;
+		this.reverb = null;
+		this.masterDsp?.initialize(this.m_nMixingFreq);
 		this.m_opl?.Reset();
 		// Pattern effects may have changed the parameters
 		this.createPlugins();
 		this.ResetPlayPos();
-	}
-
-	/**
-	 * Processes ticks without producing sound as long as they end before the given frame. Returns the new position.
-	 * The last ticks are really mixed so that filters and volume ramps have settled.
-	 */
-	skipTo(targetFrame: number): number {
-		const state = this.m_PlayState;
-		this.anyChannelMixed = false;
-		const settleFrame = targetFrame - this.m_nMixingFreq / 4;
-		while(this.prepareTick() && state.m_lTotalSampleCount + state.m_nBufferCount <= targetFrame) {
-			const doMix = state.m_lTotalSampleCount + state.m_nBufferCount > settleFrame;
-			while(state.m_nBufferCount > 0) {
-				const chunk = Math.min(D.MIXBUFFERSIZE, state.m_nBufferCount);
-				this.createStereoMix(chunk, doMix);
-				if(this.m_PlayConfig.globalVolumeAppliesToMaster) this.ProcessGlobalVolume(chunk);
-				state.m_nBufferCount -= chunk;
-				state.m_lTotalSampleCount += chunk;
-			}
-		}
-		return state.m_lTotalSampleCount;
 	}
 
 	/** Makes sure that there is something left to render. */
@@ -122,13 +124,21 @@ export class Player extends EffectsEngine {
 		return true;
 	}
 
-	private createStereoMix(count: number, doMix: boolean): void {
+	private createStereoMix(count: number): void {
 		[this.m_dryROfsVol, this.m_dryLOfsVol] = fillOffset(this.mixBuffer, count, this.m_dryROfsVol, this.m_dryLOfsVol);
 		const state = this.m_PlayState;
 		for(let i = 0; i < this.m_nMixChannels; i++) {
 			const nChn = state.ChnMix[i], chn = state.Chn[nChn];
-			const plugin = doMix ? this.getMixPlugin(chn, nChn) : null;
-			let buffer = this.mixBuffer;
+			const plugin = this.getMixPlugin(chn, nChn);
+			let buffer = this.mixBuffer, reverb: Reverb | null = null;
+			if(chn.pCurrentSample || chn.nLOfs || chn.nROfs) {
+				reverb = this.getChannelReverb(chn);
+				if(reverb) {
+					buffer = reverb.sendBuffer;
+					if(!reverb.hasInput) this.clearReverbInput(reverb, count);
+					reverb.hasInput = true;
+				}
+			}
 			if(plugin && (chn.pCurrentSample || chn.nLOfs || chn.nROfs)) {
 				// Render into plugin buffer instead of global buffer
 				buffer = plugin.mixBuffer;
@@ -137,21 +147,26 @@ export class Player extends EffectsEngine {
 					plugin.mixReady = true;
 				}
 			}
-			const ofs = mixChannel(this, chn, buffer, count, doMix);
+			const ofs = mixChannel(this, chn, buffer, count);
 			if(this.channelMixed) {
 				this.anyChannelMixed = true;
 				plugin?.resetSilence();
 			}
-			if(ofs && plugin) {
-				plugin.volDecayR = (plugin.volDecayR + ofs[0]) | 0;
-				plugin.volDecayL = (plugin.volDecayL + ofs[1]) | 0;
+			const target = plugin ?? reverb;
+			if(ofs && target) {
+				target.volDecayR = (target.volDecayR + ofs[0]) | 0;
+				target.volDecayL = (target.volDecayL + ofs[1]) | 0;
 			} else if(ofs) {
 				this.m_dryROfsVol = (this.m_dryROfsVol + ofs[0]) | 0;
 				this.m_dryLOfsVol = (this.m_dryLOfsVol + ofs[1]) | 0;
 			}
 		}
 		this.m_opl?.Mix(this.mixBuffer, count, idiv(65536 * this.m_nVSTiVolume, 48));
-		if(this.m_plugins.length && doMix) {
+		if(this.reverb?.isActive) {
+			if(!this.reverb.hasInput) this.clearReverbInput(this.reverb, count);
+			this.reverb.process(this.mixBuffer, count);
+		}
+		if(this.m_plugins.length) {
 			const { floatToInt } = this.m_PlayConfig;
 			processPlugins(this.m_plugins, this.mixBuffer, count, {
 				slots: this.m_MixPlugins, hasInput: this.anyChannelMixed, positionChanged: (state.m_flags & D.SONG_POSITIONCHANGED) !== 0,
@@ -159,6 +174,10 @@ export class Player extends EffectsEngine {
 			});
 			state.m_flags &= ~D.SONG_POSITIONCHANGED;
 		}
+	}
+
+	private clearReverbInput(reverb: Reverb, count: number): void {
+		[reverb.volDecayR, reverb.volDecayL] = fillOffset(reverb.sendBuffer, count, reverb.volDecayR, reverb.volDecayL);
 	}
 
 	private FadeSong(msec: number): boolean {
@@ -218,51 +237,12 @@ export class Player extends EffectsEngine {
 		}
 	}
 
-	/**
-	 * Runs `callback` with a fresh play state on the unmodified module, e.g. to measure its duration,
-	 * and restores the current playback state afterwards.
-	 */
-	withFreshState<R>(callback: () => R): R {
-		const saved = {
-			state: this.m_PlayState, visited: this.m_visitedRows, repeat: this.m_nRepeatCount, mixChannels: this.m_nMixChannels,
-			dryL: this.m_dryLOfsVol, dryR: this.m_dryROfsVol, dryRun: this.m_dryRun, opl: this.m_opl, plugins: this.m_plugins,
-		};
-		this.m_PlayState = new PlayState();
-		this.m_visitedRows = new RowVisitor(this);
-		this.m_nRepeatCount = 0;
-		this.m_dryRun = true;
-		this.m_opl = null;
-		this.m_plugins = [];
-		try {
-			this.ResetPlayPos();
-			return callback();
-		} finally {
-			this.m_PlayState = saved.state;
-			this.m_visitedRows = saved.visited;
-			this.m_nRepeatCount = saved.repeat;
-			this.m_nMixChannels = saved.mixChannels;
-			this.m_dryLOfsVol = saved.dryL;
-			this.m_dryROfsVol = saved.dryR;
-			this.m_dryRun = saved.dryRun;
-			this.m_opl = saved.opl;
-			this.m_plugins = saved.plugins;
-		}
-	}
-
-	/** Processes the next tick without looking at the samples. Returns its length in frames, or 0 at the song end. */
-	protected processTickOnly(): number {
-		if(!this.ProcessRow() || this.m_PlayState.m_nMusicTempo === 0) return 0;
-		this.m_PlayState.m_globalScriptState.NextGlobalTick(this.m_PlayState, this);
-		const frames = this.GetTickDuration(this.m_PlayState);
-		this.m_PlayState.m_lTotalSampleCount += frames;
-		return frames;
-	}
-
 	// ---------------------------------------------------------------- Rows
 
 	private ProcessRow(): boolean {
-		const s = this.m_PlayState, order = this.Order;
+		const s = this.m_PlayState;
 		while(++s.m_nTickCount >= s.TicksOnRow()) {
+			const order = this.Order;
 			const ignoreRow = this.NextRow((s.m_flags & D.SONG_BREAKTOROW) !== 0);
 			const songEnd = order.length;
 			const patternAt = (ord: number): number => {
@@ -297,16 +277,23 @@ export class Player extends EffectsEngine {
 			}
 			s.m_nNextOrder = s.m_nCurrentOrder;
 
-			const pattern = this.Patterns[s.m_nPattern];
+			let pattern = this.Patterns[s.m_nPattern];
 			if(!pattern) return false;
 			if(s.m_nRow >= pattern.numRows) s.m_nRow = 0;
 
 			if(this.m_visitedRows.visit(s.m_nCurrentOrder, s.m_nRow, s.Chn, ignoreRow)) {
-				this.m_visitedRows.initialize();
-				if(!this.m_nRepeatCount) return false;
-				if(this.m_nRepeatCount > 0) this.m_nRepeatCount--;
-				// Forget all but the current row
-				this.m_visitedRows.visit(s.m_nCurrentOrder, s.m_nRow, s.Chn, ignoreRow);
+				if(this.m_nRepeatCount) {
+					if(this.m_nRepeatCount > 0) this.m_nRepeatCount--;
+					// Forget all but the current row
+					this.m_visitedRows.initialize();
+					this.m_visitedRows.visit(s.m_nCurrentOrder, s.m_nRow, s.Chn, ignoreRow);
+				} else if(!(this.m_SongFlags & D.SONG_PLAYALLSONGS)) {
+					this.m_visitedRows.initialize();
+					return false;
+				} else {
+					if(!this.nextSubsong(ignoreRow)) return false;
+					pattern = this.Patterns[s.m_nPattern]!;
+				}
 			}
 
 			this.SetupNextRow(pattern.numRows);
@@ -330,6 +317,32 @@ export class Player extends EffectsEngine {
 			s.m_flags &= ~D.SONG_BREAKTOROW;
 		}
 		return this.ProcessEffects();
+	}
+
+	/** Jumps to the next subsong after the end of the current one. Returns false if there is none. */
+	private nextSubsong(ignoreRow: boolean): boolean {
+		const s = this.m_PlayState;
+		// First search for any hidden subsongs, and then try the next sequence.
+		s.m_nCurrentOrder = this.m_visitedRows.getFirstUnvisitedOrder() ?? D.ORDERINDEX_INVALID;
+		s.m_nRow = 0;
+		if(s.m_nCurrentOrder === D.ORDERINDEX_INVALID) {
+			s.m_nNextOrder = s.m_nCurrentOrder = s.m_nNextRow = 0;
+			const isLast = this.currentSequence >= this.Sequences.length - 1;
+			this.currentSequence = isLast ? 0 : this.currentSequence + 1;
+			this.m_visitedRows.initialize();
+			if(isLast) return false;
+		}
+		// Stop all playing notes from the previous song
+		s.Chn.forEach((chn, i) => chn.Reset(ResetFlags.SetPosFull, this, i, D.CHN_SYNCMUTE));
+		s.m_nMusicSpeed = this.Order.defaultSpeed;
+		s.m_nMusicTempo = this.Order.defaultTempo;
+		s.m_nGlobalVolume = this.m_nDefaultGlobalVolume;
+		s.m_nNextOrder = s.m_nCurrentOrder;
+		s.m_nNextRow = s.m_nRow;
+		// With an empty order list, the last pattern is played once more.
+		if(s.m_nCurrentOrder < this.Order.length) s.m_nPattern = this.Order.at(s.m_nCurrentOrder);
+		this.m_visitedRows.visit(s.m_nCurrentOrder, s.m_nRow, s.Chn, ignoreRow);
+		return this.isPattern(s.m_nPattern);
 	}
 
 	private startRow(chn: ModChannel, m: ModCommand): void {
@@ -930,11 +943,11 @@ export class Player extends EffectsEngine {
 	}
 
 	private GetChannelIncrement(chn: ModChannel, period: number, periodFrac: number): [increment: bigint, freq: number] {
-		let freq = chn.HasCustomTuning() ? chn.nPeriod : this.GetFreqFromPeriod(period, chn.nC5Speed, periodFrac);
+		let freq = chn.HasCustomTuning() ? chn.nPeriod : this.GetFreqFromPeriod(period >>> 0, chn.nC5Speed, periodFrac);
 		const ins = chn.pModInstrument;
 		const finetune = ins ? chn.microTuning * ins.midiPWD : chn.microTuning;
 		if(finetune) freq = saturateRoundUint32(freq * Math.pow(2, finetune / (12 * 256 * 128)));
-		if(ins && ins.pitchToTempoLock) freq = muldivr(freq, this.m_PlayState.m_nMusicTempo, ins.pitchToTempoLock);
+		if(ins && ins.pitchToTempoLock) freq = muldivr(freq, this.livePlayState.m_nMusicTempo, ins.pitchToTempoLock);
 		freq = Math.min(freq, INT32_MAX);
 		return [(BigInt(freq) << 32n) / BigInt(this.m_nMixingFreq << D.FREQ_FRACBITS), freq];
 	}
@@ -951,7 +964,7 @@ export class Player extends EffectsEngine {
 
 		let masterVol = this.m_nSamplePreAmp;
 		if(this.m_PlayConfig.useGlobalPreAmp) {
-			const attenuation = PRE_AMP_TABLE[clamp(this.GetNumChannels(), 1, 31) >> 1];
+			const attenuation = (this.masterDsp?.automaticGainControl ? PRE_AMP_AGC_TABLE : PRE_AMP_TABLE)[clamp(this.GetNumChannels(), 1, 31) >> 1];
 			masterVol = Math.trunc((Math.trunc((MIXER_PRE_AMP * masterVol) / 64) * 128) / attenuation);
 		}
 
@@ -1180,21 +1193,22 @@ export class Player extends EffectsEngine {
 
 		const config = this.m_PlayConfig;
 		const pan = clamp(chn.nRealPan, 0, 256);
-		let vol = idiv(chn.nRealVolume * masterVol, 128);
+		// The products wrap at 32 bits as in OpenMPT, which is audible with an extreme pre-amplification.
+		let vol = Math.imul(chn.nRealVolume, masterVol) >>> 7;
 		// Extra attenuation required here if we're bypassing pre-amp.
 		if(!config.useGlobalPreAmp) vol = idiv(vol, 2);
 		let left: number, right: number;
 		if(config.panningMode === D.PanningMode.SoftPanning) {
-			left = Math.trunc((vol * Math.min(128, 256 - pan)) / 256);
-			right = Math.trunc((vol * Math.min(128, pan)) / 256);
+			left = idiv(Math.imul(vol, Math.min(128, 256 - pan)), 256);
+			right = idiv(Math.imul(vol, Math.min(128, pan)), 256);
 		} else if(config.panningMode === D.PanningMode.FT2Panning) {
 			// FT2 uses square root panning. There is a 257-entry LUT for this, but FT2's internal panning ranges from 0 to 255 only.
 			const p = Math.min(pan, 255);
-			left = Math.trunc((vol * (p > 0 ? T.XMPanningTable[256 - p] : 65536)) / 65536);
-			right = Math.trunc((vol * T.XMPanningTable[p]) / 65536);
+			left = idiv(Math.imul(vol, p > 0 ? T.XMPanningTable[256 - p] : 65536), 65536);
+			right = idiv(Math.imul(vol, T.XMPanningTable[p]), 65536);
 		} else {
-			left = Math.trunc((vol * (256 - pan)) / 256);
-			right = Math.trunc((vol * pan) / 256);
+			left = idiv(Math.imul(vol, 256 - pan), 256);
+			right = idiv(Math.imul(vol, pan), 256);
 		}
 
 		// Interpolation type

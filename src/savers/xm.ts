@@ -90,14 +90,14 @@ function writeEnvelopeNodes(f: Writer, env: InstrumentEnvelope | undefined, maxV
 }
 
 /** Lists the samples of an instrument that are reachable in XM, up to the given number. */
-function sampleList(ins: ModInstrument, maxSamples: number): number[] {
+export function sampleList(ins: ModInstrument, maxSamples: number): number[] {
 	const list = new Set<number>();
 	for(const smp of ins.Keyboard.subarray(12, 12 + NOTE_COUNT)) if(smp && list.size < maxSamples) list.add(smp);
 	return [...list];
 }
 
 /** Writes the 230 bytes of the instrument header that are only present if there are samples or MIDI settings. */
-function writeInstrumentData(f: Writer, snd: SoundFile, ins: ModInstrument | null, samples: readonly number[], vibratoSample: ModSample | null): void {
+export function writeInstrumentData(f: Writer, snd: SoundFile, ins: ModInstrument | null, samples: readonly number[], vibratoSample: ModSample | null): void {
 	for(let i = 0; i < NOTE_COUNT; i++) f.u8(ins ? Math.max(samples.indexOf(ins.Keyboard[i + 12]), 0) : 0);
 	writeEnvelopeNodes(f, ins?.VolEnv, 64);
 	writeEnvelopeNodes(f, ins?.PanEnv, 63);
@@ -120,7 +120,7 @@ function writeInstrumentData(f: Writer, snd: SoundFile, ins: ModInstrument | nul
 	f.zeros(16);
 }
 
-function writeSampleHeader(f: Writer, snd: SoundFile, smp: ModSample, compat: boolean): void {
+export function writeSampleHeader(f: Writer, snd: SoundFile, smp: ModSample, compat: boolean): void {
 	let transpose = smp;
 	if(!(snd.m_nType & (D.MOD_TYPE_MOD | D.MOD_TYPE_XM))) {
 		transpose = new ModSample();

@@ -5,6 +5,7 @@
 
 import { AutoSlide, type ModChannel, type PlayState } from './channel.ts';
 import * as D from './defs.ts';
+import { Reverb } from './dsp/reverb.ts';
 import type { ModInstrument } from './instrument.ts';
 import { expandMacro, splitMessages } from './macros.ts';
 import { isNote, isNoteOrEmpty, isPcNote, ModCommand } from './modcommand.ts';
@@ -50,6 +51,22 @@ export abstract class EffectsEngine extends SoundFileBase {
 	/** Remainders of abruptly stopped channels, which are faded out to avoid clicks. */
 	protected m_dryLOfsVol = 0;
 	protected m_dryROfsVol = 0;
+	/** Created as soon as a channel uses it */
+	protected reverb: Reverb | null = null;
+	/** Settings of the reverb. Unless `reverbAllChannels` is set, only channels that enable it with S99 are sent to it. */
+	protected reverbSettings = { depth: 8, type: 0 };
+	protected reverbAllChannels = false;
+
+	/** The reverb if this channel is sent to it */
+	protected getChannelReverb(chn: ModChannel): Reverb | null {
+		if(!(chn.dwFlags & D.CHN_REVERB) && (!this.reverbAllChannels || (chn.dwFlags & D.CHN_NOREVERB))) return null;
+		if(!this.reverb) {
+			this.reverb = new Reverb(D.MIXBUFFERSIZE);
+			this.reverb.setParameters(this.reverbSettings.depth, this.reverbSettings.type);
+			this.reverb.initialize(this.m_nMixingFreq);
+		}
+		return this.reverb;
+	}
 
 	protected behaviour(flag: number): boolean { return this.m_playBehaviour[flag] !== 0; }
 
@@ -579,7 +596,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 			newPan = smp.nPan;
 		if(newPan !== null) {
 			chn.SetInstrumentPan(newPan, this);
-			if(this.behaviour(D.kPanOverride) && !(this.m_PlayState.m_flags & D.SONG_SURROUNDPAN)) {
+			if(this.behaviour(D.kPanOverride) && !(this.livePlayState.m_flags & D.SONG_SURROUNDPAN)) {
 				chn.dwFlags &= ~D.CHN_SURROUND;
 			}
 		}
@@ -1032,9 +1049,10 @@ export abstract class EffectsEngine extends SoundFileBase {
 						if(!this.behaviour(D.kITInstrWithNoteOff) || isNote(note)) chn.nNewIns = 0;
 					}
 					if(oldSample !== null && oldSample !== chn.pModSample) {
-						if(oldPlugin) {
-							oldPlugin.volDecayL += chn.nLOfs;
-							oldPlugin.volDecayR += chn.nROfs;
+						const target = oldPlugin ?? this.getChannelReverb(chn);
+						if(target) {
+							target.volDecayL += chn.nLOfs;
+							target.volDecayR += chn.nROfs;
 						} else {
 							this.m_dryLOfsVol += chn.nLOfs;
 							this.m_dryROfsVol += chn.nROfs;
@@ -1520,7 +1538,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 				}
 			}
 			state.m_nNextRow = state.m_breakRow;
-			if(!honorPatternLoop || !(this.m_PlayState.m_flags & D.SONG_PATTERNLOOP))
+			if(!honorPatternLoop || !(this.livePlayState.m_flags & D.SONG_PATTERNLOOP))
 				state.m_nNextOrder = state.m_posJump;
 		} else if(doPatternLoop) {
 			state.m_nNextOrder = state.m_nCurrentOrder;
@@ -1561,22 +1579,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 	private ProcessAutoSlides(channel: number): void {
 		const chn = this.m_PlayState.Chn[channel];
 		if(!chn.autoSlide) return;
-		if(chn.isAutoSlide(AutoSlide.TonePortamento) && !chn.rowCommand.isTonePortamento())
-			this.TonePortamento(channel, chn.portamentoSlide);
-		else if(chn.isAutoSlide(AutoSlide.TonePortamentoWithDuration))
-			this.TonePortamentoWithDuration(chn);
-		if(chn.isAutoSlide(AutoSlide.PortamentoUp))
-			this.PortamentoUp(channel, chn.nOldPortaUp, true);
-		else if(chn.isAutoSlide(AutoSlide.PortamentoDown))
-			this.PortamentoDown(channel, chn.nOldPortaDown, true);
-		else if(chn.isAutoSlide(AutoSlide.FinePortamentoUp))
-			this.FinePortamentoUp(chn, chn.nOldFinePortaUpDown);
-		else if(chn.isAutoSlide(AutoSlide.FinePortamentoDown))
-			this.FinePortamentoDown(chn, chn.nOldFinePortaUpDown);
-		if(chn.isAutoSlide(AutoSlide.PortamentoFC)) {
-			chn.fcPortaTick = !chn.fcPortaTick;
-			if(chn.fcPortaTick) chn.nPeriod -= toInt8(chn.nOldPortaUp) * 4;
-		}
+		this.ProcessAutoPitchSlides(channel);
 		if(chn.isAutoSlide(AutoSlide.FineVolumeSlideUp) && chn.rowCommand.command !== D.CMD_AUTO_VOLUMESLIDE)
 			this.FineVolumeUp(chn, 0, false);
 		if(chn.isAutoSlide(AutoSlide.FineVolumeSlideDown) && chn.rowCommand.command !== D.CMD_AUTO_VOLUMESLIDE)
@@ -1593,6 +1596,26 @@ export abstract class EffectsEngine extends SoundFileBase {
 			chn.dwFlags |= D.CHN_VIBRATO;
 		if(chn.isAutoSlide(AutoSlide.Tremolo))
 			chn.dwFlags |= D.CHN_TREMOLO;
+	}
+
+	private ProcessAutoPitchSlides(channel: number, portaDuration?: number): void {
+		const chn = this.m_PlayState.Chn[channel];
+		if(chn.isAutoSlide(AutoSlide.TonePortamento) && !chn.rowCommand.isTonePortamento())
+			this.TonePortamento(channel, chn.portamentoSlide);
+		else if(chn.isAutoSlide(AutoSlide.TonePortamentoWithDuration))
+			this.TonePortamentoWithDuration(chn, portaDuration);
+		if(chn.isAutoSlide(AutoSlide.PortamentoUp))
+			this.PortamentoUp(channel, chn.nOldPortaUp, true);
+		else if(chn.isAutoSlide(AutoSlide.PortamentoDown))
+			this.PortamentoDown(channel, chn.nOldPortaDown, true);
+		else if(chn.isAutoSlide(AutoSlide.FinePortamentoUp))
+			this.FinePortamentoUp(chn, chn.nOldFinePortaUpDown);
+		else if(chn.isAutoSlide(AutoSlide.FinePortamentoDown))
+			this.FinePortamentoDown(chn, chn.nOldFinePortaUpDown);
+		if(chn.isAutoSlide(AutoSlide.PortamentoFC)) {
+			chn.fcPortaTick = !chn.fcPortaTick;
+			if(chn.fcPortaTick) chn.nPeriod -= toInt8(chn.nOldPortaUp) * 4;
+		}
 	}
 
 	/** Extended pattern cells that control plugin parameters. */
@@ -1644,7 +1667,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 		}
 		let doTrigger: boolean;
 		if(this.m_nType === D.MOD_TYPE_OKT)
-			doTrigger = (chn.noteSlideParam & 0xF0) === 0x10 || (this.m_PlayState.m_flags & D.SONG_FIRSTTICK) !== 0;
+			doTrigger = (chn.noteSlideParam & 0xF0) === 0x10 || (this.livePlayState.m_flags & D.SONG_FIRSTTICK) !== 0;
 		else
 			doTrigger = !chn.isFirstTick && --chn.noteSlideCounter === 0;
 		if(!doTrigger) return;
@@ -1688,7 +1711,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 				return;
 			}
 			chn.volSlideDownStart = chn.nGlobalVol;
-			chn.volSlideDownTotal = chn.volSlideDownRemain = Math.min(param * this.m_PlayState.m_nMusicSpeed, 0xFFFF);
+			chn.volSlideDownTotal = chn.volSlideDownRemain = Math.min(param * this.livePlayState.m_nMusicSpeed, 0xFFFF);
 		} else if(chn.volSlideDownTotal) {
 			chn.nGlobalVol = chn.volSlideDownRemain ? muldivr(chn.volSlideDownStart, --chn.volSlideDownRemain, chn.volSlideDownTotal) : 0;
 		}
@@ -1703,7 +1726,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 				return;
 			}
 			const sourceNote = this.GetNoteFromPeriod(chn.nPeriod, chn.nFineTune, chn.nC5Speed);
-			chn.portamentoSlide = muldivr(Math.abs(chn.rowCommand.note - sourceNote), 64, this.m_PlayState.m_nMusicSpeed * param);
+			chn.portamentoSlide = muldivr(Math.abs(chn.rowCommand.note - sourceNote), 64, this.livePlayState.m_nMusicSpeed * param);
 		} else if(chn.nPeriod && chn.nPortamentoDest) {
 			chn.dwFlags |= D.CHN_PORTAMENTO;
 			const actualDelta = this.PeriodsAreFrequencies() ? chn.portamentoSlide : -chn.portamentoSlide;
@@ -1839,7 +1862,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 			if(this.m_nType !== D.MOD_TYPE_DBM) return;
 		}
 		if(!chn.isFirstTick
-		 || (this.m_PlayState.m_nMusicSpeed === 1 && this.behaviour(D.kSlidesAtSpeed1))
+		 || (this.livePlayState.m_nMusicSpeed === 1 && this.behaviour(D.kSlidesAtSpeed1))
 		 || (this.m_SongFlags & D.SONG_FASTPORTAS)) {
 			chn.nPeriod = this.DoFreqSlide(chn, chn.nPeriod, param * 4);
 		}
@@ -1876,7 +1899,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 			if(this.m_nType !== D.MOD_TYPE_DBM) return;
 		}
 		if(!chn.isFirstTick
-		 || (this.m_PlayState.m_nMusicSpeed === 1 && this.behaviour(D.kSlidesAtSpeed1))
+		 || (this.livePlayState.m_nMusicSpeed === 1 && this.behaviour(D.kSlidesAtSpeed1))
 		 || (this.m_SongFlags & D.SONG_FASTPORTAS)) {
 			chn.nPeriod = this.DoFreqSlide(chn, chn.nPeriod, param * -4);
 		}
@@ -2051,7 +2074,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 		if(this.behaviour(D.kMODIgnorePanning)) {
 			return;
 		}
-		if (!(this.m_PlayState.m_flags & D.SONG_SURROUNDPAN) && (panBits === Pan8bit || this.behaviour(D.kPanOverride))) {
+		if (!(this.livePlayState.m_flags & D.SONG_SURROUNDPAN) && (panBits === Pan8bit || this.behaviour(D.kPanOverride))) {
 			chn.dwFlags &= ~D.CHN_SURROUND;
 		}
 		if(panBits === Pan4bit) {
@@ -2116,7 +2139,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 				}
 			}
 		}
-		if(!chn.isFirstTick || (this.m_SongFlags & D.SONG_FASTVOLSLIDES) || (this.m_PlayState.m_nMusicSpeed === 1 && this.m_nType === D.MOD_TYPE_DBM)) {
+		if(!chn.isFirstTick || (this.m_SongFlags & D.SONG_FASTVOLSLIDES) || (this.livePlayState.m_nMusicSpeed === 1 && this.m_nType === D.MOD_TYPE_DBM)) {
 			if (param & 0x0F) {
 				if(!(this.m_nType & ITMPT) || (param & 0xF0) === 0)
 					newVolume -= ((param & 0x0F) * 4);
@@ -2891,7 +2914,6 @@ export abstract class EffectsEngine extends SoundFileBase {
 		const loopStart = loop ? smp.nLoopStart : smp.nSustainStart;
 		const loopEnd = loop ? smp.nLoopEnd : smp.nSustainEnd;
 		if(++chn.nEFxOffset >= loopEnd - loopStart) chn.nEFxOffset = 0;
-		if(this.m_dryRun) return;
 		if(!this.originalSampleData.has(smp)) this.originalSampleData.set(smp, smp.data!.slice());
 		const pos = smp.start + (loopStart + chn.nEFxOffset) * smp.numChannels;
 		for(let i = 0; i < smp.numChannels; i++) smp.data![pos + i] = ~smp.data![pos + i];

@@ -77,7 +77,7 @@ function packPattern(snd: SoundFile, pattern: Pattern, channelType: Uint8Array):
 }
 
 /** `dataOffset` is the position of the waveform in the file. */
-function sampleHeader(smp: ModSample, dataOffset: number): Uint8Array {
+export function sampleHeader(smp: ModSample, dataOffset: number): Uint8Array {
 	const f = new Writer();
 	const isAdlib = (smp.uFlags & D.CHN_ADLIB) !== 0, isPCM = !isAdlib && smp.HasSampleData();
 	f.u8(isAdlib ? 2 : isPCM ? 1 : 0);

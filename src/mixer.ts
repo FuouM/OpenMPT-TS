@@ -374,10 +374,10 @@ class MixLoop {
 }
 
 /**
- * Mixes a channel into the buffer; with `doMix` unset only the position is advanced.
+ * Mixes a channel into the buffer.
  * Returns the offset to be faded out: [first, second] output channel.
  */
-export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array, count: number, doMix: boolean): readonly [number, number] | null {
+export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array, count: number): readonly [number, number] | null {
 	ctx.channelMixed = false;
 	if(!chn.pCurrentSample && !chn.nLOfs && !chn.nROfs) return null;
 	let offset = 0;
@@ -409,7 +409,7 @@ export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array,
 			chn.dwFlags &= ~D.CHN_PINGPONGFLAG;
 			break;
 		}
-		if(!doMix || (!chn.nRampLength && !(chn.leftVol | chn.rightVol))) {
+		if(!chn.nRampLength && !(chn.leftVol | chn.rightVol)) {
 			chn.position += chn.increment * BigInt(num);
 			chn.nROfs = chn.nLOfs = 0;
 			offset += num * 2;

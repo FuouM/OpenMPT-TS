@@ -51,7 +51,7 @@ function writeEnvelope(f: Writer, env: InstrumentEnvelope, isFilter: boolean, of
 	f.u8(0);
 }
 
-function writeInstrument(f: Writer, snd: SoundFile, ins: ModInstrument, compat: boolean): void {
+export function writeInstrument(f: Writer, snd: SoundFile, ins: ModInstrument, compat: boolean): void {
 	const keyboard = [...ins.Keyboard.subarray(0, INSTRUMENT_NOTES)].map(smp => (smp < D.MAX_SAMPLES ? smp : 0));
 	const numSamples = new Set(keyboard.filter(smp => smp > 0 && smp <= snd.m_nSamples)).size;
 	const bank = ins.wMidiBank - 1;
@@ -96,7 +96,7 @@ function writeInstrument(f: Writer, snd: SoundFile, ins: ModInstrument, compat: 
 	}
 }
 
-function writeSampleHeader(f: Writer, snd: SoundFile, smp: ModSample, dataOffset: number, compression: number): void {
+export function writeSampleHeader(f: Writer, snd: SoundFile, smp: ModSample, dataOffset: number, compression: number): void {
 	const isAdlib = (smp.uFlags & D.CHN_ADLIB) !== 0;
 	const hasWaveform = !isAdlib && smp.HasSampleData();
 	const has = (flag: number): boolean => (smp.uFlags & flag) !== 0;

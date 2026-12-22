@@ -182,6 +182,7 @@ export class ModInstrument {
 		this.PitchEnv.sanitize(modType === D.MOD_TYPE_AMS ? 255 : D.ENVELOPE_MAX);
 		for(let i = 0; i < 128; i++) {
 			if(this.NoteMap[i] < D.NOTE_MIN || this.NoteMap[i] > D.NOTE_MAX) this.NoteMap[i] = i + D.NOTE_MIN;
+			if(this.Keyboard[i] >= D.MAX_SAMPLES) this.Keyboard[i] = 0;
 		}
 		if(this.nMixPlug > D.MAX_MIXPLUGINS) this.nMixPlug = 0;
 	}

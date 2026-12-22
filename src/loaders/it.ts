@@ -123,7 +123,7 @@ function readEnvelope(h: FileReader, env: InstrumentEnvelope, offset: number, ma
 	return flags;
 }
 
-function readInstrument(file: FileReader, ins: ModInstrument, type: number): void {
+export function readInstrument(file: FileReader, ins: ModInstrument, type: number): void {
 	const start = file.position;
 	// Extended instruments have another 120 bytes for sample numbers above 255.
 	const h = new FileReader(file.bytes(INSTRUMENT_SIZE + 120));

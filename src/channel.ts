@@ -360,6 +360,13 @@ export class PlayState {
 	readonly ChnMix = new Uint16Array(D.MAX_CHANNELS);
 	readonly Chn: ModChannel[] = Array.from({ length: D.MAX_CHANNELS }, () => new ModChannel());
 
+	/** Copies the state including the first `numChannels` channels. The state of the global script is not copied. */
+	assign(src: PlayState, numChannels: number): void {
+		const { m_globalScriptState, ChnMix, Chn, ...values } = src;
+		Object.assign(this, values);
+		this.ChnMix.set(ChnMix);
+		for(let i = 0; i < numChannels; i++) this.Chn[i].assign(Chn[i]);
+	}
 	ResetGlobalVolumeRamping(): void {
 		this.m_lHighResRampingGlobalVolume = this.m_nGlobalVolume << D.VOLUMERAMPPRECISION;
 		this.m_nGlobalVolumeDestination = this.m_nGlobalVolume;
