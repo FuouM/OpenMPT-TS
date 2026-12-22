@@ -7,6 +7,7 @@
 
 import type { ModChannel } from './channel.ts';
 import * as D from './defs.ts';
+import { GetAmigaTable, MINIMUM_INTERVAL } from './paula.ts';
 import { firTable, polyphaseTables } from './resampler.ts';
 import type { ModSample } from './sample.ts';
 import { FastSincTable } from './tables.ts';
@@ -25,7 +26,7 @@ const chunkL = new Int32Array(D.MIXBUFFERSIZE);
 const chunkR = new Int32Array(D.MIXBUFFERSIZE);
 
 /** Reads `count` interpolated samples of one channel of the waveform and scales them to 16 bit. */
-function interpolate(
+export function interpolate(
 	out: Int32Array, count: number, mode: number, data: Int8Array | Int16Array, origin: number, stride: number,
 	position: bigint, increment: bigint,
 ): void {
@@ -90,6 +91,51 @@ function interpolate(
 	}
 }
 
+/**
+ * Reads `count` samples by feeding the waveform to the emulated Amiga sound chip, which has a mono output:
+ * stereo samples are mixed down first.
+ */
+function interpolateAmiga(ctx: MixContext, chn: ModChannel, out: Int32Array, count: number, data: Int8Array | Int16Array, origin: number, stereo: boolean): void {
+	const paula = chn.paulaState;
+	paula.setSampleRate(ctx.m_nMixingFreq);
+	const table = GetAmigaTable(ctx.emulateAmiga, (chn.dwFlags & D.CHN_AMIGAFILTER) !== 0);
+	const { position, increment } = chn;
+	const numSteps = paula.numSteps;
+	const subIncrement = numSteps ? increment / BigInt(numSteps) : 0n;
+	let subInt = Number(subIncrement >> 32n), subFrac = Number(subIncrement & FRAC_MASK);
+	// Partial sample increments may read past the start or end of the sample. In this case, don't apply them to the last output sample.
+	// This should only happen with notes well outside the Amiga note range.
+	const lastStatic = (intPart(position + increment * BigInt(count)) >>> 0) > chn.nLength ? count - 1 : -1;
+
+	const incInt = Number(increment >> 32n), incFrac = Number(increment & FRAC_MASK);
+	let posInt = Number(position >> 32n), frac = Number(position & FRAC_MASK);
+	const scale = data instanceof Int8Array ? 256 : 1;
+	// The input is reduced to 14 bits
+	const read = stereo
+		? (pos: number): number => ((data[origin + pos * 2] + data[origin + pos * 2 + 1]) * scale) / 8 | 0
+		: (pos: number): number => (data[origin + pos] * scale) / 4 | 0;
+	for(let i = 0; i < count; i++) {
+		if(i === lastStatic) subInt = subFrac = 0;
+		let p = posInt, f = frac;
+		// First, process steps of full length
+		for(let step = numSteps; step > 0; step--) {
+			paula.InputSample(read(p));
+			paula.Clock(MINIMUM_INTERVAL);
+			p += subInt;
+			if((f += subFrac) >= TWO32) { f -= TWO32; p++; }
+		}
+		// Now, process any remaining clocks
+		const remainClocks = paula.remainingClocks();
+		if(remainClocks) {
+			paula.InputSample(read(p));
+			paula.Clock(remainClocks);
+		}
+		out[i] = paula.OutputSample(table);
+		posInt += incInt;
+		if((frac += incFrac) >= TWO32) { frac -= TWO32; posInt++; }
+	}
+}
+
 const FILTER_MIN = -32768 * 512, FILTER_MAX = 32767 * 512;
 const clipFilter = (v: number): number => (v < FILTER_MIN ? FILTER_MIN : v > FILTER_MAX ? FILTER_MAX : v);
 
@@ -115,11 +161,16 @@ function resonantFilter(chn: ModChannel, buf: Int32Array, count: number, right: 
 }
 
 /** Mixes `count` frames of a channel into the interleaved stereo buffer. */
-function mixChunk(chn: ModChannel, data: Int8Array | Int16Array, origin: number, stereo: boolean, mode: number, buffer: Int32Array, offset: number, count: number): void {
+function mixChunk(ctx: MixContext, chn: ModChannel, data: Int8Array | Int16Array, origin: number, stereo: boolean, mode: number, buffer: Int32Array, offset: number, count: number): void {
 	const right = stereo ? chunkR : chunkL;
 	const stride = stereo ? 2 : 1;
-	interpolate(chunkL, count, mode, data, origin, stride, chn.position, chn.increment);
-	if(stereo) interpolate(chunkR, count, mode, data, origin + 1, stride, chn.position, chn.increment);
+	if(mode === D.SRCMODE_AMIGA) {
+		interpolateAmiga(ctx, chn, chunkL, count, data, origin, stereo);
+		if(stereo) chunkR.set(chunkL.subarray(0, count));
+	} else {
+		interpolate(chunkL, count, mode, data, origin, stride, chn.position, chn.increment);
+		if(stereo) interpolate(chunkR, count, mode, data, origin + 1, stride, chn.position, chn.increment);
+	}
 	if(chn.dwFlags & D.CHN_FILTER) {
 		resonantFilter(chn, chunkL, count, false);
 		if(stereo) resonantFilter(chn, chunkR, count, true);
@@ -185,6 +236,11 @@ export interface MixContext {
 	readonly m_playBehaviour: Uint8Array;
 	readonly Samples: readonly ModSample[];
 	readonly m_nSamples: number;
+	readonly m_nMixingFreq: number;
+	/** Set by mixChannel(): whether the channel was audible at the end of the chunk. */
+	channelMixed: boolean;
+	/** Amiga model for SRCMODE_AMIGA, one of AmigaFilter in paula.ts */
+	readonly emulateAmiga: number;
 }
 
 /** Determines from where and for how long a waveform can be read before a loop point needs attention. */
@@ -318,10 +374,11 @@ class MixLoop {
 }
 
 /**
- * Mixes a channel into the buffer; with `doMix` unset only the position is advanced.
+ * Mixes a channel into the buffer.
  * Returns the offset to be faded out: [first, second] output channel.
  */
-export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array, count: number, doMix: boolean): readonly [number, number] | null {
+export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array, count: number): readonly [number, number] | null {
+	ctx.channelMixed = false;
 	if(!chn.pCurrentSample && !chn.nLOfs && !chn.nROfs) return null;
 	let offset = 0;
 	const flushOffset = (remaining: number): [number, number] => {
@@ -352,17 +409,19 @@ export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array,
 			chn.dwFlags &= ~D.CHN_PINGPONGFLAG;
 			break;
 		}
-		if(!doMix || (!chn.nRampLength && !(chn.leftVol | chn.rightVol))) {
+		if(!chn.nRampLength && !(chn.leftVol | chn.rightVol)) {
 			chn.position += chn.increment * BigInt(num);
 			chn.nROfs = chn.nLOfs = 0;
 			offset += num * 2;
+			ctx.channelMixed = false;
 		} else {
 			const last = offset + num * 2 - 2;
 			const first = buffer[last], second = buffer[last + 1];
-			mixChunk(chn, chn.pModSample!.data!, loop.origin, stereo, mode, buffer, offset, num);
+			mixChunk(ctx, chn, chn.pModSample!.data!, loop.origin, stereo, mode, buffer, offset, num);
 			chn.nROfs = buffer[last] - first;
 			chn.nLOfs = buffer[last + 1] - second;
 			offset += num * 2;
+			ctx.channelMixed = true;
 		}
 		remaining -= num;
 		if(chn.nRampLength) {

@@ -1,0 +1,5 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": { "noEmit": false, "types": [], "lib": ["ES2022", "DOM", "DOM.Iterable"], "rootDir": ".", "outDir": "dist-web" },
+	"include": ["web"]
+}

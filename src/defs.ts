@@ -2,6 +2,8 @@
 // Copyright (c) 1997-2003, Olivier Lapicque
 // BSD-3-Clause, see LICENSE. TypeScript port of soundlib/Snd_defs.h and soundlib/modcommand.h.
 
+/** Tick count that makes the player advance to the next row */
+export const TICKS_ROW_FINISHED = 0xFFFFFFFE;
 export const ROWINDEX_INVALID = 0xFFFFFFFF;
 export const CHANNELINDEX_INVALID = 0xFFFF;
 export const ORDERINDEX_INVALID = 0xFFFF;
@@ -405,7 +407,10 @@ export const kITNoteCutWithPorta = 134;
 export const kITVolColNoSlidePropagation = 135;
 export const kITStoppedFilterEnvAtStart = 136;
 export const kITCompatGxxCarryPortaWithIns = 137;
-export const kMaxPlayBehaviours = 138;
+export const kITUpdateSampleGlobalVol = 138;
+export const kMaxPlayBehaviours = 139;
+
+export const MAX_TICKS_PER_ROW = 65536;
 
 
 // Constants

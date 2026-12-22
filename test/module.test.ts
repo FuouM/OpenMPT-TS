@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { encodeWav, Module } from '../src/index.ts';
+import * as D from '../src/defs.ts';
+import { type DspOptions, encodeWav, Module } from '../src/index.ts';
 
 const fixture = (name: string): Buffer => readFileSync(new URL(`fixtures/${name}`, import.meta.url));
 
@@ -59,16 +60,53 @@ test('reads nothing more after the end until rewound', () => {
 	assert.deepEqual(readAll(mod), first);
 });
 
-test('seeking continues like normal playback', () => {
+test('seeks to the first row at or after the given time', () => {
 	for(const name of ['random1.mod', 'random2.s3m', 'random3.xm', 'random3.it']) {
 		const mod = new Module(fixture(name));
-		const all = readAll(mod);
 		const wanted = mod.duration * 0.6;
-		const start = mod.seek(wanted);
-		assert.ok(start <= wanted && start > wanted - 0.2);
-		const offset = Math.round(start * mod.sampleRate) * 2;
-		mod.read(4800).forEach((v, i) => assert.ok(Math.abs(v - all[offset + i]) < 0.01, `${name}, value ${i}`));
+		const time = mod.seek(wanted), { order, row } = mod.position;
+		assert.ok(time >= wanted && time < wanted + 1, `${name}: ${time} s instead of ${wanted} s`);
+		assert.equal(mod.positionSeconds, time);
+		mod.read(4800);
+		assert.equal(mod.positionSeconds, time + 4800 / mod.sampleRate);
+		assert.equal(mod.seekTo(order, row), mod.timeAt(order, row));
 	}
+	const mod = new Module(fixture('test.xm'));
+	assert.equal(mod.seek(1e6), mod.duration);
+});
+
+test('selects subsongs', () => {
+	const mod = new Module(fixture('test.mod')), { soundFile } = mod, order = soundFile.Order;
+	const single = mod.subsongs[0];
+	// A second song behind the end of the first one
+	order.orders.length = order.lengthTailTrimmed();
+	const start = order.orders.push(D.PATTERNINDEX_INVALID, order.orders[0]) - 1;
+	const songs = soundFile.GetAllSubSongs(), index = songs.findIndex(song => song.startOrder === start);
+	assert.ok(index > 0);
+	assert.equal(songs[0].duration, single.duration);
+
+	// The list of subsongs is only created once per module.
+	const reloaded = new Module(fixture('test.mod'));
+	reloaded.soundFile.Order.orders.splice(0, Infinity, ...order.orders);
+	reloaded.selectSubsong(index);
+	assert.equal(reloaded.position.order, start);
+	assert.equal(reloaded.duration, songs[index].duration);
+	reloaded.selectSubsong(-1);
+	assert.equal(reloaded.duration, songs.reduce((sum, song) => sum + song.duration, 0));
+	assert.ok(readAll(reloaded).length / 2 / reloaded.sampleRate >= reloaded.duration);
+	assert.throws(() => reloaded.selectSubsong(songs.length), RangeError);
+});
+
+test('applies optional effects to the output', () => {
+	const render = (dsp?: DspOptions): Float32Array => new Module(fixture('random3.it'), dsp && { dsp }).read(48000);
+	const plain = render();
+	assert.deepEqual(render({}), plain);
+	const effects: DspOptions[] = [
+		{ surround: {} }, { megaBass: {} }, { equalizer: { gains: [32, 24, 16, 16, 8, 0] } }, { bitCrush: 6 }, { reverb: { type: 5 } },
+	];
+	for(const dsp of effects) assert.notDeepEqual(render(dsp), plain, JSON.stringify(dsp));
+	assert.deepEqual(render({ equalizer: { gains: [16, 16, 16, 16, 16, 16] } }).map(Math.fround), plain);
+	assert.throws(() => render({ reverb: { type: 99 } }), RangeError);
 });
 
 test('encodes WAV files', () => {

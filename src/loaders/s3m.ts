@@ -6,16 +6,17 @@
 import * as D from '../defs.ts';
 import { ModCommand } from '../modcommand.ts';
 import type { SoundFile } from '../module.ts';
+import type { ModSample } from '../sample.ts';
 import { clamp, FileReader, muldivr, nullTerminated } from '../util.ts';
 import { readSample, type SampleFormat } from './sampleio.ts';
 import type { ModuleFactory } from './types.ts';
-import { impulseTrackerVersion, majorMinor, openMPTVersion, SCHISM_EPOCH, schismDate, schismTrackerVersion } from './versions.ts';
+import { decodeITEditTimer, impulseTrackerVersion, majorMinor, openMPTVersion, SCHISM_EPOCH, schismDate, schismTrackerVersion } from './versions.ts';
 
 const TRACKER_MASK = 0xF000;
 const TRK = {
 	ScreamTracker: 0x1000, ImagoOrpheus: 0x2000, ImpulseTracker: 0x3000, SchismTracker: 0x4000, OpenMPT: 0x5000,
 	BeRoTracker: 0x6000, CreamTracker: 0x7000,
-	Akord: 0x0208, ST3_00: 0x1300, ST3_01: 0x1301, ST3_20: 0x1320, IT1_old: 0x3320, IT2_14: 0x3214,
+	Akord: 0x0208, ST3_00: 0x1300, ST3_01: 0x1301, ST3_20: 0x1320, IT1_old: 0x3320, IT2_07: 0x3207, IT2_14: 0x3214,
 	BeRoTrackerOld: 0x4100, GraoumfTracker: 0x5447, NESMusa: 0x5700, Camoto: 0xCA00, PlayerPRO: 0x2013,
 } as const;
 const FLAG_ST2_VIBRATO = 0x01, FLAG_AMIGA_LIMITS = 0x10, FLAG_FAST_VOLUME_SLIDES = 0x40;
@@ -47,11 +48,72 @@ export function convertS3MCommand(m: ModCommand, command: number, param: number,
 	}
 }
 
+export interface S3MSampleHeader {
+	type: number;
+	filename: string;
+	/** Position of the sample data */
+	offset: number;
+	length: number;
+	loopStart: number;
+	loopEnd: number;
+	volume: number;
+	pack: number;
+	flags: number;
+	c5speed: number;
+	/** Shares its bytes with length and loop points. */
+	patch: Uint8Array;
+	gusAddress: number;
+	name: string;
+	magic: string;
+}
+
+/** Reads a sample header, of which 80 bytes must be available. */
+export function readS3MSampleHeader(file: FileReader): S3MSampleHeader {
+	const type = file.u8(), filename = nullTerminated(file.str(12)), ptr = file.bytes(3);
+	const patch = file.sub(file.position, 12).bytes(12);
+	const length = file.u32(), loopStart = file.u32(), loopEnd = file.u32(), volume = file.u8();
+	file.skip(1);
+	const pack = file.u8(), flags = file.u8(), c5speed = file.u32();
+	file.skip(4);
+	const gusAddress = file.u16();
+	file.skip(6);
+	return {
+		type, filename, offset: (ptr[1] << 4) | (ptr[2] << 12) | (ptr[0] << 20), length, loopStart, loopEnd,
+		volume, pack, flags, c5speed, patch, gusAddress, name: file.str(28), magic: file.str(4),
+	};
+}
+
+export function convertS3MSample(h: S3MSampleHeader, smp: ModSample, isST3: boolean): void {
+	smp.filename = h.filename;
+	if(h.type === 1) {
+		smp.nLength = h.length;
+		smp.nLoopStart = Math.min(h.loopStart, h.length ? h.length - 1 : 0);
+		smp.nLoopEnd = Math.min(h.loopEnd, h.length);
+		smp.setFlag(D.CHN_LOOP, (h.flags & SMP_LOOP) !== 0);
+	}
+	if(smp.nLoopEnd < 2 || smp.nLoopStart >= smp.nLoopEnd) {
+		smp.nLoopStart = smp.nLoopEnd = 0;
+		smp.uFlags = 0;
+	}
+	if(h.type === 2) smp.SetAdlib(true, h.patch);
+	smp.nVolume = Math.min(h.volume, 64) * 4;
+	smp.nC5Speed = h.c5speed;
+	// ST3 ignores or clamps the high 16 bits depending on the instrument type
+	if(isST3) smp.nC5Speed = h.type === 2 ? h.c5speed & 0xFFFF : Math.min(h.c5speed, 0xFFFF);
+	if(smp.nC5Speed === 0) smp.nC5Speed = 8363;
+	else if(smp.nC5Speed < 1024) smp.nC5Speed = 1024;
+}
+
+export function s3mSampleFormat({ pack, flags }: S3MSampleHeader, signed: boolean): SampleFormat {
+	if(pack === 4 && !(flags & (SMP_16BIT | SMP_STEREO))) return { bits: 8, stereo: false, encoding: 'adpcm' };
+	return { bits: flags & SMP_16BIT ? 16 : 8, stereo: (flags & SMP_STEREO) !== 0, encoding: signed ? 'signed' : 'unsigned' };
+}
+
 export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | null {
 	const file = new FileReader(data);
 	if(!file.canRead(96)) return null;
-	const name = file.str(28);
-	file.skip(1);
+	const name = file.str(27); // The last character of the 28-byte field is ignored.
+	file.skip(2);
 	const fileType = file.u8();
 	file.skip(2);
 	const ordNum = file.u16(), smpNum = file.u16(), patNum = file.u16(), flags = file.u16(), cwtv = file.u16(), formatVersion = file.u16();
@@ -59,8 +121,7 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	const globalVol = file.u8(), speed = file.u8(), tempo = file.u8(), masterVolume = file.u8(), ultraClicks = file.u8();
 	const usePanningTable = file.u8() === 0xFC;
 	const reservedText = String.fromCharCode(...data.subarray(file.position, file.position + 8));
-	const reserved2 = file.u16();
-	file.skip(4);
+	const reserved2 = file.u16(), reserved3 = file.u32();
 	file.skip(2);
 	const special = file.u16();
 	const channels = file.bytes(32);
@@ -70,14 +131,13 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 
 	let numChannels = 4;
 	channels.forEach((c, i) => { if(c !== 0xFF) numChannels = i + 1; });
-	numChannels = Math.max(numChannels, 4);
 	const snd = create(D.MOD_TYPE_S3M, numChannels);
 	const behaviour = snd.m_playBehaviour;
 	snd.m_nMinPeriod = 64;
 	snd.m_nMaxPeriod = 32767;
 
 	// ST3 ignores Zxx commands, so if we find that a file was made with ST3, we should erase all MIDI macros.
-	let keepMidiMacros = false, tracker = '', trackerWithVersion = false, nonCompatTracker = false, isST3 = false;
+	let keepMidiMacros = false, tracker = '', trackerWithVersion = false, nonCompatTracker = false, isST3 = false, editTimer = 0;
 
 	snd.Order.assignBytes(file.bytes(ordNum), 0xFF, 0xFE);
 	const sampleOffsets = Array.from({ length: smpNum }, () => file.u16());
@@ -132,6 +192,8 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 		break;
 	case TRK.ImpulseTracker:
 		tracker = cwtv === TRK.IT1_old ? 'Impulse Tracker 1.03' : impulseTrackerVersion(cwtv, 0);
+		// Starting from version 2.07, IT stores the total edit time of a module in the "reserved" field
+		if(cwtv >= TRK.IT2_07 && reserved3) editTimer = decodeITEditTimer(cwtv, reserved3);
 		nonCompatTracker = true;
 		for(const b of [D.kPeriodsAreHertz, D.kITRetrigger, D.kITShortSampleRetrig, D.kST3SampleSwap, D.kITPortaNoNote, D.kITPortamentoSwapResetsPos]) behaviour[b] = 1;
 		snd.m_nMinPeriod = 1;
@@ -146,6 +208,7 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 			if(schismVersion >= schismDate(2021, 5, 2)) behaviour[D.kPeriodsAreHertz] = 1;
 			if(schismVersion >= schismDate(2016, 5, 13)) behaviour[D.kITShortSampleRetrig] = 1;
 			behaviour[D.kST3TonePortaWithAdlibNote] = 0;
+			if(cwtv === 0x4FFF) editTimer = reserved3;
 		}
 		nonCompatTracker = true;
 		break;
@@ -159,7 +222,10 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 			trackerWithVersion = true;
 		} else if(cwtv !== TRK.GraoumfTracker) {
 			let version = (cwtv & 0x0FFF) * 0x10000;
-			if(version >= 0x01290000) version += reserved2;
+			if(version >= 0x01290000) {
+				version += reserved2;
+				editTimer = reserved3; // Since OpenMPT 1.32.00.31
+			}
 			snd.m_dwLastSavedWithVersion = version;
 			tracker = `OpenMPT ${openMPTVersion(version)}`;
 		} else {
@@ -176,6 +242,7 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	default:
 		if(cwtv === TRK.Camoto) tracker = 'Camoto';
 	}
+	if(editTimer) snd.m_fileHistory.push({ fatDate: 0, fatTime: 0, openTime: editTimer });
 	if(trackerWithVersion) tracker += ` ${majorMinor(cwtv)}`;
 
 	if(nonCompatTracker) {
@@ -207,7 +274,12 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	else if(!(masterVolume & 0x7F)) snd.m_nSamplePreAmp = 48;
 	else snd.m_nSamplePreAmp = Math.max(masterVolume & 0x7F, 0x10);
 	const isStereo = (masterVolume & 0x80) !== 0 || snd.m_dwLastSavedWithVersion !== 0;
-	if(!isStereo) snd.m_nSamplePreAmp = muldivr(snd.m_nSamplePreAmp, 8, 11);
+	// Approximately as loud as in DOSBox and a real SoundBlaster 16
+	snd.m_nVSTiVolume = (cwtv & TRACKER_MASK) === TRK.SchismTracker && cwtv !== TRK.BeRoTrackerOld && schismVersion < schismDate(2018, 11, 12) ? 64 : 36;
+	if(!isStereo) {
+		snd.m_nSamplePreAmp = muldivr(snd.m_nSamplePreAmp, 8, 11);
+		snd.m_nVSTiVolume = muldivr(snd.m_nVSTiVolume, 8, 11);
+	}
 
 	const isAdlibChannel: boolean[] = [];
 	snd.ChnSettings.forEach((chn, i) => {
@@ -235,42 +307,18 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	for(let i = 0; i < snd.m_nSamples; i++) {
 		if(!file.seek(sampleOffsets[i] * 16) || !file.canRead(80)) continue;
 		const smp = snd.Samples[i + 1];
-		const type = file.u8();
-		smp.filename = nullTerminated(file.str(12));
-		const ptr = file.bytes(3);
-		const length = file.u32(), loopStart = file.u32(), loopEnd = file.u32(), volume = file.u8();
-		file.skip(1);
-		const pack = file.u8(), smpFlags = file.u8(), c5speed = file.u32();
-		file.skip(4);
-		const gusAddress = file.u16();
-		file.skip(6);
-		smp.name = nullTerminated(file.str(28));
-		if(type === 1) {
-			smp.nLength = length;
-			smp.nLoopStart = Math.min(loopStart, length ? length - 1 : 0);
-			smp.nLoopEnd = Math.min(loopEnd, length);
-			smp.setFlag(D.CHN_LOOP, (smpFlags & SMP_LOOP) !== 0);
-		}
-		if(smp.nLoopEnd < 2 || smp.nLoopStart >= smp.nLoopEnd) {
-			smp.nLoopStart = smp.nLoopEnd = 0;
-			smp.uFlags = 0;
-		}
-		smp.nVolume = Math.min(volume, 64) * 4;
-		smp.nC5Speed = c5speed;
-		if(isST3) smp.nC5Speed = type === 2 ? c5speed & 0xFFFF : Math.min(c5speed, 0xFFFF);
-		if(smp.nC5Speed === 0) smp.nC5Speed = 8363;
-		else if(smp.nC5Speed < 1024) smp.nC5Speed = 1024;
+		const header = readS3MSampleHeader(file);
+		convertS3MSample(header, smp, isST3);
+		smp.name = nullTerminated(header.name);
 
-		if(type >= 2) continue; // AdLib instruments are not supported and stay silent
-		if(length !== 0) {
-			const adpcm = pack === 4 && !(smpFlags & (SMP_16BIT | SMP_STEREO));
-			const format: SampleFormat = adpcm ? { bits: 8, stereo: false, encoding: 'adpcm' }
-				: { bits: smpFlags & SMP_16BIT ? 16 : 8, stereo: (smpFlags & SMP_STEREO) !== 0, encoding: oldVersion ? 'signed' : 'unsigned' };
-			if(file.seek((ptr[1] << 4) | (ptr[2] << 12) | (ptr[0] << 20))) readSample(smp, file, format);
+		if(header.type >= 2) continue;
+		if(header.length !== 0) {
+			const format = s3mSampleFormat(header, oldVersion);
+			if(file.seek(header.offset)) readSample(smp, file, format);
 			anySamples = true;
-			anyADPCM ||= adpcm;
+			anyADPCM ||= format.encoding === 'adpcm';
 		}
-		gusAddresses |= gusAddress;
+		gusAddresses |= header.gusAddress;
 	}
 
 	const useGUS = gusAddresses > 1;
@@ -316,8 +364,8 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 			if(channel < numChannels) pattern.get(row, channel, m);
 			else m.clear();
 			if(b & 0x20) {
-				const note = file.u8();
-				m.instr = file.u8();
+				const [note, instr] = file.exact(2);
+				m.instr = instr;
 				if(note < 0xF0) m.note = clamp((note & 0x0F) + 12 * (note >> 4) + 12 + D.NOTE_MIN, D.NOTE_MIN, D.NOTE_MAX);
 				else if(note === 0xFE) m.note = D.NOTE_NOTECUT;
 				else if(note === 0xFF) m.note = D.NOTE_NONE;
@@ -328,7 +376,7 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 				else m.setVolume(D.VOLCMD_VOLUME, Math.min(volume, 64));
 			}
 			if(b & 0x80) {
-				const command = file.u8(), param = file.u8();
+				const [command, param] = file.exact(2);
 				convertS3MCommand(m, command, param, false);
 				if(m.command === D.CMD_S3MCMDEX && (m.param & 0xF0) === 0xA0 && cwtv < TRK.ST3_20) {
 					// Convert the old stereo control effect of ST3 < 3.20 to panning
@@ -360,6 +408,7 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 		}
 	}
 
+	snd.formatType = 's3m';
 	snd.formatName = 'Scream Tracker 3';
 	snd.trackerName = tracker;
 	snd.charset = snd.m_dwLastSavedWithVersion ? 'windows-1252' : 'cp437';

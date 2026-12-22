@@ -29,6 +29,8 @@ export class ModSample {
 	nVibRate = 0;
 	name = '';
 	filename = '';
+	/** Registers of an AdLib instrument (11 of 12 bytes used); only valid with CHN_ADLIB. */
+	adlib: Uint8Array = new Uint8Array(12);
 	cues: number[] = new Array<number>(9).fill(D.MAX_SAMPLE_LENGTH);
 
 	/** Waveform including the guard areas, or null. The first frame is at index {@link start}. */
@@ -38,6 +40,7 @@ export class ModSample {
 
 	constructor(type = 0) {
 		if(type === D.MOD_TYPE_XM) this.uFlags = D.CHN_PANNING;
+		if(type & (D.MOD_TYPE_DBM | D.MOD_TYPE_IMF | D.MOD_TYPE_MED)) this.cues = this.cues.map((_, i) => Math.trunc(((i + 1) * 255 * 256) / 9));
 	}
 
 	get is16Bit(): boolean { return (this.uFlags & D.CHN_16BIT) !== 0; }
@@ -59,6 +62,17 @@ export class ModSample {
 			this.data = new Int8Array(elements);
 			this.start = LOOKAHEAD * MAX_SAMPLING_POINT_SIZE;
 		}
+		return true;
+	}
+
+	/** Copies the waveform of another sample, including its bit depth and number of channels. The length must be set already and is limited to that of the source. */
+	copyWaveform(from: ModSample): boolean {
+		if(!from.HasSampleData()) return false;
+		this.nLength = Math.min(this.nLength, from.nLength);
+		this.setFlag(D.CHN_16BIT, from.is16Bit);
+		this.setFlag(D.CHN_STEREO, (from.uFlags & D.CHN_STEREO) !== 0);
+		if(!this.allocate()) return false;
+		this.data!.set(from.data!.subarray(from.start, from.start + this.nLength * from.numChannels), this.start);
 		return true;
 	}
 
@@ -107,6 +121,23 @@ export class ModSample {
 		const f2t = clamp(saturateRoundInt32(Math.log(this.nC5Speed * (1.0 / 8363.0)) * (12.0 * 128.0 * (1.0 / Math.LN2))), -16384, 16383);
 		this.RelativeTone = (Math.trunc(f2t / 128) << 24) >> 24;
 		this.nFineTune = f2t % 128 | 0;
+	}
+	Transpose(amount: number): void { this.nC5Speed = saturateRoundUint32(this.nC5Speed * Math.pow(2, amount)); }
+	/** Turns the sample into an AdLib instrument or back into a regular one. */
+	SetAdlib(enable: boolean, patch: Uint8Array = new Uint8Array(12)): void {
+		if(!enable && this.uFlags & D.CHN_ADLIB) this.setDefaultCuePoints();
+		this.setFlag(D.CHN_ADLIB, enable);
+		if(enable) {
+			// Bogus sample to make playback work
+			this.uFlags &= ~(D.CHN_16BIT | D.CHN_STEREO);
+			this.nLength = 4;
+			this.allocate();
+			this.adlib = patch.slice(0, 12);
+		}
+	}
+	/** Cue points that are useful for extending the regular offset command. */
+	set16BitCuePoints(): void {
+		for(let i = 0; i < 9; i++) this.cues[i] = (i + 1) << 16;
 	}
 	setDefaultCuePoints(): void {
 		for(let i = 0; i < 9; i++) this.cues[i] = (i + 1) << 11;

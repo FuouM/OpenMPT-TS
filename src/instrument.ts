@@ -4,6 +4,8 @@
 // TypeScript port of soundlib/ModInstrument.h and soundlib/ModInstrument.cpp.
 
 import * as D from './defs.ts';
+import type { SynthEvent } from './instrumentsynth.ts';
+import type { Tuning } from './tuning.ts';
 import { clamp, muldiv } from './util.ts';
 
 export interface EnvelopeNode {
@@ -128,6 +130,14 @@ export class ModInstrument {
 	nMidiDrumKey = 0;
 	midiPWD = 2;
 	nMixPlug = 0;
+	/** How the note volume is sent to the plugin. */
+	pluginVelocityHandling: number = D.PLUGIN_VELOCITYHANDLING_CHANNEL;
+	/** What volume commands do with the plugin. */
+	pluginVolumeHandling: number = D.PLUGIN_VOLUMEHANDLING_IGNORE;
+	/** Custom tuning, or null to use the regular one of the format. */
+	pTuning: Tuning | null = null;
+	/** Synthesiser scripts (upstream: synth.m_scripts). */
+	synthScripts: SynthEvent[][] = [];
 	/** Tempo in units of 1 / TEMPO_FRACT BPM, or 0. */
 	pitchToTempoLock = 0;
 	readonly VolEnv = new InstrumentEnvelope();
@@ -152,10 +162,12 @@ export class ModInstrument {
 		return envType === D.ENV_PANNING ? this.PanEnv : envType === D.ENV_PITCH ? this.PitchEnv : this.VolEnv;
 	}
 
-	sanitize(): void {
+	sanitize(modType: number): void {
 		this.nFadeOut = Math.min(this.nFadeOut, 65536);
 		this.nGlobalVol = Math.min(this.nGlobalVol, 64);
 		this.nPan = Math.min(this.nPan, 256);
+		this.wMidiBank = Math.min(this.wMidiBank, 16384);
+		this.nMidiProgram = Math.min(this.nMidiProgram, 128);
 		this.nMidiChannel = Math.min(this.nMidiChannel, 17);
 		if(this.nNNA > D.NewNoteAction.NoteFade) this.nNNA = D.NewNoteAction.NoteCut;
 		if(this.nDCT > D.DuplicateCheckType.Plugin) this.nDCT = D.DuplicateCheckType.None;
@@ -167,9 +179,10 @@ export class ModInstrument {
 		this.nResSwing = Math.min(this.nResSwing, 64);
 		this.VolEnv.sanitize();
 		this.PanEnv.sanitize();
-		this.PitchEnv.sanitize();
+		this.PitchEnv.sanitize(modType === D.MOD_TYPE_AMS ? 255 : D.ENVELOPE_MAX);
 		for(let i = 0; i < 128; i++) {
 			if(this.NoteMap[i] < D.NOTE_MIN || this.NoteMap[i] > D.NOTE_MAX) this.NoteMap[i] = i + D.NOTE_MIN;
+			if(this.Keyboard[i] >= D.MAX_SAMPLES) this.Keyboard[i] = 0;
 		}
 		if(this.nMixPlug > D.MAX_MIXPLUGINS) this.nMixPlug = 0;
 	}

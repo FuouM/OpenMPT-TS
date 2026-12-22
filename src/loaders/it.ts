@@ -8,12 +8,13 @@ import { type InstrumentEnvelope, ModInstrument } from '../instrument.ts';
 import { ModCommand } from '../modcommand.ts';
 import type { SoundFile } from '../module.ts';
 import { ModSample } from '../sample.ts';
-import { clamp, FileReader, nullTerminated, spacePadded, toInt8 } from '../util.ts';
-import { loadExtendedInstrumentProperties, loadExtendedSongProperties, readMessage, readNames, setInitialChannelState, skipMixPlugins } from './extensions.ts';
+import { clamp, FileReader, spacePadded, toInt8 } from '../util.ts';
+import { loadExtendedInstrumentProperties, loadExtendedSongProperties, loadMixPlugins, readMessage, readName, setInitialChannelState } from './extensions.ts';
+import { loadMPTMProperties } from './mptm.ts';
 import { convertS3MCommand } from './s3m.ts';
 import { type Encoding, readSample, type SampleFormat } from './sampleio.ts';
 import type { ModuleFactory } from './types.ts';
-import { impulseTrackerVersion, majorMinor, openMPTVersion, SCHISM_EPOCH, schismDate, schismTrackerVersion } from './versions.ts';
+import { decodeITEditTimer, formatVersion, impulseTrackerVersion, isTestVersion, majorMinor, openMPTVersion, SCHISM_EPOCH, schismDate, schismTrackerVersion } from './versions.ts';
 
 // Header flags
 const USE_STEREO = 0x01, VOL0_OPTIMISATIONS = 0x02, INSTRUMENT_MODE = 0x04, LINEAR_SLIDES = 0x08, OLD_EFFECTS = 0x10, COMPAT_GXX = 0x20,
@@ -26,6 +27,7 @@ const CVT_SIGNED = 0x01, CVT_BIG_ENDIAN = 0x02, CVT_DELTA = 0x04, CVT_PTM8TO16 =
 
 const AUTO_VIBRATO = [D.VIB_SINE, D.VIB_RAMP_DOWN, D.VIB_SQUARE, D.VIB_RANDOM, D.VIB_RAMP_UP, 0, 0, 0];
 const OLD_INSTRUMENT_SIZE = 554, INSTRUMENT_SIZE = 554;
+const MPTM_MAX_ORDERS = 4000;
 
 /** Fixes in Schism Tracker by release date. Older versions play these files differently. */
 const SCHISM_QUIRKS: ReadonlyArray<readonly [date: number, behaviour: number]> = [
@@ -63,7 +65,7 @@ function readKeyboard(file: FileReader, ins: ModInstrument): void {
 function readOldInstrument(file: FileReader, ins: ModInstrument): void {
 	const h = file.chunk(OLD_INSTRUMENT_SIZE);
 	if(!h.magic('IMPI')) return;
-	ins.filename = nullTerminated(h.str(13));
+	ins.filename = readName(h, 13);
 	const flags = h.u8();
 	const env = ins.VolEnv;
 	env.setFlag(D.ENV_ENABLED, (flags & 0x01) !== 0);
@@ -93,19 +95,19 @@ function readOldInstrument(file: FileReader, ins: ModInstrument): void {
 	if(Math.max(env.nSustainStart, env.nSustainEnd) >= env.nodes.length) env.setFlag(D.ENV_SUSTAIN, false);
 }
 
-function readEnvelope(h: FileReader, env: InstrumentEnvelope, offset: number): number {
+/** `maxNodes` is 25 in the IT format. Only the first 25 nodes are stored here, the complete envelope of an MPTM file is in the instrument extensions. */
+function readEnvelope(h: FileReader, env: InstrumentEnvelope, offset: number, maxNodes: number): number {
 	const flags = h.u8(), num = h.u8(), lpb = h.u8(), lpe = h.u8(), slb = h.u8(), sle = h.u8();
-	const MAX_NODES = 25;
 	env.setFlag(D.ENV_ENABLED, (flags & 0x01) !== 0);
 	env.setFlag(D.ENV_LOOP, (flags & 0x02) !== 0);
 	env.setFlag(D.ENV_SUSTAIN, (flags & 0x04) !== 0);
 	env.setFlag(D.ENV_CARRY, (flags & 0x08) !== 0);
-	env.nLoopStart = Math.min(lpb, MAX_NODES);
-	env.nLoopEnd = clamp(lpe, env.nLoopStart, MAX_NODES);
-	env.nSustainStart = Math.min(slb, MAX_NODES);
-	env.nSustainEnd = clamp(sle, env.nSustainStart, MAX_NODES);
+	env.nLoopStart = Math.min(lpb, maxNodes);
+	env.nLoopEnd = clamp(lpe, env.nLoopStart, maxNodes);
+	env.nSustainStart = Math.min(slb, maxNodes);
+	env.nSustainEnd = clamp(sle, env.nSustainStart, maxNodes);
 	const nodes = env.nodes;
-	for(let i = 0; i < MAX_NODES; i++) {
+	for(let i = 0; i < 25; i++) {
 		const value = clamp(toInt8(h.u8() + offset), 0, 64);
 		let tick = h.u16();
 		if(i >= num) continue;
@@ -116,17 +118,18 @@ function readEnvelope(h: FileReader, env: InstrumentEnvelope, offset: number): n
 		}
 		nodes.push({ tick, value });
 	}
+	while(nodes.length < Math.min(num, maxNodes)) nodes.push({ tick: 0, value: 0 });
 	h.skip(1);
 	return flags;
 }
 
-function readInstrument(file: FileReader, ins: ModInstrument): void {
+export function readInstrument(file: FileReader, ins: ModInstrument, type: number): void {
 	const start = file.position;
 	// Extended instruments have another 120 bytes for sample numbers above 255.
 	const h = new FileReader(file.bytes(INSTRUMENT_SIZE + 120));
 	let size = 0;
 	if(h.magic('IMPI')) {
-		ins.filename = nullTerminated(h.str(13));
+		ins.filename = readName(h, 13);
 		ins.nNNA = h.u8();
 		ins.nDCT = h.u8();
 		ins.nDNA = h.u8();
@@ -140,7 +143,8 @@ function readInstrument(file: FileReader, ins: ModInstrument): void {
 		if(!(pan & 0x80)) ins.dwFlags |= D.INS_SETPANNING;
 		ins.nVolSwing = Math.min(h.u8(), 100);
 		ins.nPanSwing = Math.min(h.u8(), 64);
-		h.skip(4);
+		const trackerVersion = h.u16();
+		h.skip(2);
 		ins.name = spacePadded(h.str(26));
 		ins.nIFC = h.u8();
 		ins.nIFR = h.u8();
@@ -150,13 +154,24 @@ function readInstrument(file: FileReader, ins: ModInstrument): void {
 			ins.nMixPlug = ins.nMidiChannel - 128;
 			ins.nMidiChannel = 0;
 		}
-		const program = h.u8();
-		if(program < 128) ins.nMidiProgram = program + 1;
-		h.skip(2);
+		// MPT used to have a slightly different encoding of MIDI program and banks which we are trying to fix here.
+		// Impulse Tracker / Schism Tracker will set the tracker version to 0 in IT files.
+		// Chibi Tracker sets it to 0x214, but always writes 0 for program and bank anyway. Old BeRoTracker versions set it to 0x214 or 0x217.
+		const program = h.u8(), bankLow = h.u8(), bankHigh = h.u8();
+		if([0x0202, 0x0211, 0x0220, 0x0214].includes(trackerVersion) && program !== 0xFF) {
+			if(program <= 128) ins.nMidiProgram = program;
+			// These versions also ignored the high bank nibble (was only handled correctly in OpenMPT instrument extensions)
+			const bank = bankLow | (bankHigh << 8);
+			if(bank <= 128) ins.wMidiBank = bank;
+		} else {
+			if(program < 128) ins.nMidiProgram = program + 1;
+			ins.wMidiBank = (bankLow < 128 ? bankLow + 1 : 0) + (bankHigh < 128 ? bankHigh << 7 : 0);
+		}
 		readKeyboard(h, ins);
-		readEnvelope(h, ins.VolEnv, 0);
-		readEnvelope(h, ins.PanEnv, 32);
-		ins.PitchEnv.setFlag(D.ENV_FILTER, (readEnvelope(h, ins.PitchEnv, 32) & 0x80) !== 0);
+		const maxNodes = type === D.MOD_TYPE_MPT ? D.MAX_ENVPOINTS : 25;
+		readEnvelope(h, ins.VolEnv, 0, maxNodes);
+		readEnvelope(h, ins.PanEnv, 32, maxNodes);
+		ins.PitchEnv.setFlag(D.ENV_FILTER, (readEnvelope(h, ins.PitchEnv, 32, maxNodes) & 0x80) !== 0);
 		size = INSTRUMENT_SIZE;
 		if(h.magic('MPTX') || h.magic('XTPM')) {
 			for(let i = 0; i < 120; i++) ins.Keyboard[i] |= h.u8() << 8;
@@ -182,10 +197,10 @@ interface SampleInfo {
 }
 
 /** Reads a sample header. The cursor must point to it. */
-function readSampleHeader(file: FileReader, smp: ModSample, cwtv: number): SampleInfo {
+export function readSampleHeader(file: FileReader, smp: ModSample, cwtv: number): SampleInfo {
 	file.skip(4); // IMPS
 	smp.setDefaultCuePoints();
-	smp.filename = nullTerminated(file.str(13));
+	smp.filename = readName(file, 13);
 	smp.nGlobalVol = Math.min(file.u8(), 64);
 	const flags = file.u8();
 	smp.nVolume = Math.min(file.u8() * 4, 256);
@@ -193,7 +208,8 @@ function readSampleHeader(file: FileReader, smp: ModSample, cwtv: number): Sampl
 	const cvt = file.u8(), pan = file.u8();
 	smp.nPan = Math.min((pan & 0x7F) * 4, 256);
 	smp.uFlags = (pan & 0x80 ? D.CHN_PANNING : 0) | (flags & SMP_LOOP ? D.CHN_LOOP : 0) | (flags & SMP_SUSTAIN ? D.CHN_SUSTAINLOOP : 0)
-		| (flags & SMP_BIDI_LOOP ? D.CHN_PINGPONGLOOP : 0) | (flags & SMP_BIDI_SUSTAIN ? D.CHN_PINGPONGSUSTAIN : 0);
+		| (flags & SMP_BIDI_LOOP ? D.CHN_PINGPONGLOOP : 0) | (flags & SMP_BIDI_SUSTAIN ? D.CHN_PINGPONGSUSTAIN : 0)
+		| (cvt === CVT_OPL ? D.CHN_ADLIB : cvt === CVT_EXTERNAL ? D.SMP_KEEPONDISK : 0);
 	smp.nLength = file.u32();
 	smp.nLoopStart = file.u32();
 	smp.nLoopEnd = file.u32();
@@ -242,6 +258,16 @@ function convertVolumeColumn(m: ModCommand, vol: number, version: number): void 
 	}
 }
 
+/** Date and time in the format of FAT file systems. Invalid values are limited to their valid range. */
+function readFATDate(file: FileReader): { fatDate: number, fatTime: number } {
+	const date = file.u16(), time = file.u16();
+	if(!date && !time) return { fatDate: 0, fatTime: 0 };
+	return {
+		fatDate: (date & 0xFE00) | (clamp((date >> 5) & 0x0F, 1, 12) << 5) | clamp(date & 0x1F, 1, 31),
+		fatTime: (Math.min(time >> 11, 23) << 11) | (Math.min((time >> 5) & 0x3F, 59) << 5) | Math.min(time & 0x1F, 29),
+	};
+}
+
 export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | null {
 	const file = new FileReader(data);
 	if(!file.canRead(192)) return null;
@@ -253,20 +279,24 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	if(!file.canRead(ordNum + (insNum + smpNum + patNum) * 4)) return null;
 	const reservedIs = (tag: string): boolean => new FileReader(data.subarray(0x3C)).magic(tag);
 
-	// OpenMPT crap at the end of file: MPTM files masquerade as IT files
+	// OpenMPT crap at the end of file: MPTM files masquerade as IT files, except for those of old 1.17.02.4x releases
+	let mptStart = 0;
+	if(data.length >= 4) {
+		file.seek(data.length - 4);
+		mptStart = file.u32();
+	}
 	let isMPTM = id === 'tpm.';
 	if(!isMPTM && cwtv > 0x888 && cwtv <= 0xFFF) {
-		const end = new FileReader(data);
-		end.seek(data.length - 4);
-		const start = end.u32();
-		isMPTM = start >= 0x100 && start < data.length && end.seek(start) && end.magic('228');
+		isMPTM = mptStart >= 0x100 && mptStart < data.length && file.seek(mptStart) && file.magic('228');
 	}
-	if(isMPTM) throw new Error('OpenMPT MPTM files are not supported');
 
 	const snd = create(D.MOD_TYPE_IT, 0);
+	if(isMPTM) snd.SetType(D.MOD_TYPE_MPT);
 	const behaviour = snd.m_playBehaviour;
 	let modPlugMade = false, tracker = '';
-	if((cwtv & 0xF000) === 0x5000) {
+	if(isMPTM) {
+		// The version is in the song extensions
+	} else if((cwtv & 0xF000) === 0x5000) {
 		// OpenMPT Version number (Major.Minor)
 		// This will only be interpreted as "made with ModPlug" (i.e. disable compatible playback etc) if the "reserved" field is set to "OMPT" - else, compatibility was used.
 		let version = (cwtv & 0x0FFF) * 0x10000;
@@ -303,7 +333,17 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	snd.m_nSamplePreAmp = Math.min(mv, 128);
 
 	// Read orders, instrument, sample and pattern offsets
-	snd.Order.assignBytes(file.bytes(ordNum), 0xFF, 0xFE);
+	file.seek(192);
+	if(isMPTM && cwtv > 0x88A && cwtv <= 0x88D) {
+		// Deprecated format used for MPTM files created with OpenMPT 1.17.02.46 - 1.17.02.48.
+		if(file.u16() !== 0) return null;
+		const count = file.u32();
+		if(count > MPTM_MAX_ORDERS || !file.canRead(count * 4)) return null;
+		for(let i = 0; i < count; i++) snd.Order.orders.push(file.u32() & 0xFFFF);
+		if(!file.canRead((insNum + smpNum + patNum) * 4)) return null;
+	} else {
+		snd.Order.assignBytes(file.bytes(ordNum), 0xFF, 0xFE);
+	}
 	const readOffsets = (count: number): number[] => Array.from({ length: count }, () => file.u32());
 	const insPos = readOffsets(insNum), smpPos = readOffsets(smpNum), patPos = readOffsets(patNum);
 
@@ -323,12 +363,10 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	if(possiblyUNMO3 && cwtv === 0) tracker = 'UNMO3 v0/1';
 
 	// Reading IT Edit History Info
-	let historyEntries = 0;
 	if(special & EMBED_HISTORY) {
 		const count = file.u16();
 		if(file.canRead(count * 8) && file.position + count * 8 <= minPtr) {
-			historyEntries = count;
-			file.skip(count * 8);
+			for(let i = 0; i < count; i++) snd.m_fileHistory.push({ ...readFATDate(file), openTime: file.u32() });
 			if(possiblyUNMO3 && count === 0) tracker = special & EMBED_HIGHLIGHTS ? 'UNMO3 <= 2.4.0.1' : 'UNMO3';
 		} else {
 			// Oops, we were not supposed to read this.
@@ -341,23 +379,23 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	}
 
 	// Reading MIDI Output & Macros
-	if(((flags & REQ_MIDI_CONFIG) || (special & EMBED_MIDI_CONFIG)) && file.canRead(4896)) snd.m_MidiCfg.load(file.bytes(4896));
+	if((flags & REQ_MIDI_CONFIG) || (special & EMBED_MIDI_CONFIG)) snd.m_MidiCfg.load(file.exact(4896));
 
 	// Read pattern and channel names, plugin data
 	let hasModPlugExtensions = false;
-	let patternNames: string[] = [];
+	let patternNames = new FileReader(new Uint8Array(0));
 	if(file.magic('PNAM')) {
-		patternNames = readNames(file, 32);
+		patternNames = file.chunk(file.u32());
 		hasModPlugExtensions = true;
 	}
 	if(file.magic('CNAM')) {
-		const names = readNames(file, 20).slice(0, D.MAX_BASECHANNELS);
-		snd.setNumChannels(names.length);
-		names.forEach((n, i) => (snd.ChnSettings[i].szName = n));
+		const names = file.chunk(file.u32());
+		snd.setNumChannels(Math.floor(names.length / D.MAX_CHANNELNAME));
+		for(const chn of snd.ChnSettings) chn.szName = readName(names, D.MAX_CHANNELNAME);
 		hasModPlugExtensions = true;
 	}
 	const pluginChunk = file.chunk(minPtr >= file.position ? minPtr - file.position : file.bytesLeft);
-	const { found: hasPluginChunks, isBeRoTracker } = skipMixPlugins(snd, pluginChunk, false);
+	const { found: hasPluginChunks, isBeRoTracker } = loadMixPlugins(snd, pluginChunk, false);
 	if(hasPluginChunks) hasModPlugExtensions = true;
 
 	if(cwtv === 0x0217 && cmwt === 0x0200 && reserved === 0 && !isBeRoTracker) {
@@ -384,7 +422,7 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		if(insPos[i] > 0 && file.seek(insPos[i]) && file.canRead(554)) {
 			const ins = new ModInstrument();
 			if(cmwt < 0x0200) readOldInstrument(file, ins);
-			else readInstrument(file, ins);
+			else readInstrument(file, ins, snd.m_nType);
 			ins.midiPWD = toInt8(pwd); // MIDI Pitch Wheel Depth is a global setting in IT. Apply it to all instruments.
 			snd.Instruments[i + 1] = ins;
 		}
@@ -405,15 +443,12 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		if(muteBuggySamples && !info.hasData) smp.nLength = 0;
 		if(!file.seek(info.offset)) continue;
 		if(info.cvt === CVT_OPL) {
-			file.skip(12); // OPL instruments are not supported and stay silent
+			// FM instrument in MPTM
+			if(file.canRead(12)) smp.SetAdlib(true, file.bytes(12));
+			else smp.adlib = Uint8Array.of(0, 8, 0, 0, 0, 16, 0, 0, 0, 24, 0, 0); // Shares its memory with the default cue points
 		} else if(info.cvt === CVT_EXTERNAL) {
-			// External samples are not supported. Skip the file name.
-			let length = 0, b: number;
-			do {
-				b = file.u8();
-				length = (length << 7) | (b & 0x7F);
-			} while((b & 0x80) && file.canRead(1));
-			file.skip(length);
+			// External sample in MPTM file: These are not supported. Skip the file name.
+			file.skip(file.varInt());
 		} else {
 			readSample(smp, file, info.format);
 			if(info.format.encoding === 'unsigned' && smp.nLength !== 0) possibleXMconversion = true; // There is some XM to IT converter (don't know which one) and it identifies as IT 2.04.
@@ -482,14 +517,14 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	for(let pat = 0; pat < numPats; pat++) {
 		if(patPos[pat] === 0 || !file.seek(patPos[pat])) {
 			// Empty 64-row pattern
-			snd.insertPattern(pat, 64).name = patternNames[pat] ?? '';
+			snd.insertPattern(pat, 64).name = readName(patternNames, D.MAX_PATTERNNAME);
 			continue;
 		}
 		const len = file.u16(), numRows = file.u16();
 		if(!file.skip(4) || numRows < 1 || numRows > D.MAX_PATTERN_ROWS) continue;
 		const chunk = file.chunk(len);
 		const pattern = snd.insertPattern(pat, numRows);
-		pattern.name = patternNames[pat] ?? '';
+		pattern.name = readName(patternNames, D.MAX_PATTERNNAME);
 		// Read pattern data
 		const chnMask = new Uint8Array(128);
 		const last = Array.from({ length: 128 }, () => new ModCommand());
@@ -515,7 +550,7 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 				if(note < 0x80) m.note = note + D.NOTE_MIN;
 				else if(note === 0xFF) m.note = D.NOTE_KEYOFF;
 				else if(note === 0xFE) m.note = D.NOTE_NOTECUT;
-				else if(note === 0xFD) m.note = D.NOTE_NONE; // Note: in MPTM format, NOTE_FADE is written as 0xFD to save some space.
+				else if(note === 0xFD && !isMPTM) m.note = D.NOTE_NONE; // Note: in MPTM format, NOTE_FADE is written as 0xFD to preserve compatibility with older OpenMPT versions.
 				else m.note = D.NOTE_FADE;
 				lastValue.note = m.note;
 			}
@@ -527,7 +562,7 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 				lastValue.setVolume(m.volcmd, m.vol);
 			}
 			if(mask & 0x08) {
-				const command = chunk.u8(), param = chunk.u8();
+				const [command, param] = chunk.exact(2);
 				convertS3MCommand(m, command, param, true);
 				if(m.command === D.CMD_S3MCMDEX && (m.param & 0xF0) === 0xA0 && cwtv < 0x0200) {
 					// In some IT-compatible trackers, it is possible to input a parameter without a command. IT 1.xx has no high offset command.
@@ -541,8 +576,8 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 			if(ch < numChannels) pattern.set(row, ch, m);
 		}
 	}
-	if(!hasVolColOffset) {
-		// Delete the default cue points if they are not used
+	if(!hasVolColOffset && (!isMPTM || snd.m_dwLastSavedWithVersion < 0x01240206)) {
+		// Remove (default) cue points if no volume column offset is found (unless it's a new enough MPTM file, which could contain intentionally-placed custom cue points that we don't want to lose)
 		for(let i = 1; i <= snd.m_nSamples; i++) snd.Samples[i].cues.fill(D.MAX_SAMPLE_LENGTH);
 	}
 
@@ -556,6 +591,7 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		let compatExport = !reservedIs('OMPT') && (cwtv & 0xF000) === 0x5000;
 		if(snd.m_dwLastSavedWithVersion === 0x01170000) compatExport = !hasInstrumentExtensions && !hasSongExtensions && !hasModPlugExtensions;
 		if(compatExport) tracker += ' (compatibility export)';
+		else if(isTestVersion(snd.m_dwLastSavedWithVersion)) tracker += ' (test build)';
 	} else {
 		const noHighlight = highlightMajor === 0 && highlightMinor === 0;
 		switch(cwtv >> 12) {
@@ -591,8 +627,14 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 				&& snd.m_nSamples > 1 && snd.Samples[1].filename === 'XXXXXXXX.YYY') {
 				tracker = 'CheeseTracker';
 			} else if(!tracker) {
-				if(cwtv === 0 || (cwtv >= 0x0208 && cwtv <= 0x0214 && !reserved && !historyEntries)) tracker = 'Unknown';
-				else if(cmwt < 0x0300) tracker = impulseTrackerVersion(cwtv, cmwt);
+				// Any file made with IT starting from v2.07 onwards should have an edit history
+				if(cwtv === 0 || (cwtv >= 0x0208 && cwtv <= 0x0214 && !reserved && !snd.m_fileHistory.length)) {
+					tracker = 'Unknown';
+				} else if(cmwt < 0x0300) {
+					tracker = impulseTrackerVersion(cwtv, cmwt);
+					// Starting from version 2.07, IT stores the total edit time of a module in the "reserved" field
+					if(!snd.m_fileHistory.length && reserved) snd.m_fileHistory.push({ fatDate: 0, fatTime: 0, openTime: decodeITEditTimer(cwtv, reserved) });
+				}
 			}
 			break;
 		case 1: {
@@ -616,7 +658,12 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		// Resonant filters were introduced in IT 2.14. Avoid misinterpreting Zxx commands in older files.
 		snd.m_MidiCfg.clearZxxMacros();
 	}
-	snd.formatName = `Impulse Tracker ${majorMinor(cmwt)}`;
+	if(isMPTM && cwtv > 0x0889 && file.seek(mptStart)) {
+		// Text without a declared character set is assumed to be UTF-8
+		loadMPTMProperties(data.subarray(mptStart), snd, cwtv, 'utf-8');
+	}
+	snd.formatType = isMPTM ? 'mptm' : 'it';
+	snd.formatName = isMPTM ? 'OpenMPT MPTM' : `Impulse Tracker ${formatVersion(cmwt)}`;
 	snd.trackerName = tracker + (anyADPCM ? ' (ADPCM packed)' : '');
 	snd.charset = snd.m_dwLastSavedWithVersion ? 'windows-1252' : 'cp437';
 	return snd;

@@ -1,47 +1,21 @@
 // Copyright (c) 2004-2026, OpenMPT Project Developers and Contributors
 // Copyright (c) 1997-2003, Olivier Lapicque
 // BSD-3-Clause, see LICENSE.
-// TypeScript port of soundlib/Load_mod.cpp and soundlib/MODTools.cpp.
+// TypeScript port of soundlib/Load_mod.cpp.
 
 import * as D from '../defs.ts';
-import { MOD2XMFineTune } from '../effects.ts';
+import { ModInstrument } from '../instrument.ts';
+import { Event, type SynthEvent } from '../instrumentsynth.ts';
+import { AdjustMode } from '../length.ts';
 import { ModCommand } from '../modcommand.ts';
-import { ModSample } from '../sample.ts';
 import type { SoundFile } from '../module.ts';
-import { ProTrackerPeriodTable } from '../tables.ts';
 import { clamp, FileReader, spacePadded } from '../util.ts';
+import { cleanSampleName, convertModCommand, convertMODSample, decodeMODPatternEntry, getNumPatterns, INVALID_BYTE_FRAGILE_THRESHOLD, INVALID_BYTE_THRESHOLD, invalidByteScore, parseMODSampleHeader } from './modtools.ts';
 import { encodedSize, readSample, type SampleFormat } from './sampleio.ts';
 import type { ModuleFactory } from './types.ts';
 
-const INVALID_BYTE_THRESHOLD = 40, INVALID_BYTE_FRAGILE_THRESHOLD = 1;
+const TAKETRACKER_MAGIC = '\x8B\xBE\xB4\xBA\x8B\xAD\xBE\xBC\xB4\xBA\xAD\xBA\xBB\xFF\xA8\xB6\xAB\xB7\xFF\xA9\xBA\xAD\xAC\xB6\xB0\xB1\xFF\xEF\xF1\xE6\xBA\xFE\xFE\xFE\xFE\xFE';
 const ENABLE_MOD_PANNING_THRESHOLD = 0x30;
-
-const EFFECTS = [
-	D.CMD_ARPEGGIO, D.CMD_PORTAMENTOUP, D.CMD_PORTAMENTODOWN, D.CMD_TONEPORTAMENTO,
-	D.CMD_VIBRATO, D.CMD_TONEPORTAVOL, D.CMD_VIBRATOVOL, D.CMD_TREMOLO,
-	D.CMD_PANNING8, D.CMD_OFFSET, D.CMD_VOLUMESLIDE, D.CMD_POSITIONJUMP,
-	D.CMD_VOLUME, D.CMD_PATTERNBREAK, D.CMD_MODCMDEX, D.CMD_TEMPO,
-	// XM only
-	D.CMD_GLOBALVOLUME, D.CMD_GLOBALVOLSLIDE, D.CMD_NONE, D.CMD_NONE,
-	D.CMD_KEYOFF, D.CMD_SETENVPOSITION, D.CMD_NONE, D.CMD_NONE,
-	D.CMD_NONE, D.CMD_PANNINGSLIDE, D.CMD_NONE, D.CMD_RETRIG,
-	D.CMD_NONE, D.CMD_TREMOR, D.CMD_NONE, D.CMD_NONE,
-	D.CMD_DUMMY, D.CMD_XFINEPORTAUPDOWN, D.CMD_PANBRELLO, D.CMD_MIDI,
-	D.CMD_SMOOTHMIDI, D.CMD_SMOOTHMIDI, D.CMD_XPARAM,
-];
-
-/** Converts a MOD or XM effect. */
-export function convertModCommand(m: ModCommand, command: number, param: number): void {
-	m.command = D.CMD_NONE;
-	m.param = param;
-	if(command === 0 && param === 0) return;
-	if(command === 0x0F && param < 0x20) {
-		m.command = D.CMD_SPEED;
-	} else if(command < EFFECTS.length) {
-		m.command = EFFECTS[command];
-		if(m.command === D.CMD_PATTERNBREAK) m.param = ((param >> 4) * 10 + (param & 0x0F)) & 0xFF;
-	}
-}
 
 interface Magic {
 	tracker: string;
@@ -107,106 +81,53 @@ function checkMagic(magic: string): Magic | null {
 }
 
 function readSwapped(file: FileReader, count: number, swap: boolean): Uint8Array {
-	const b = file.bytes(count);
-	if(swap) for(let i = 0; i + 1 < count; i += 2) [b[i], b[i + 1]] = [b[i + 1], b[i]];
+	const start = file.position, complete = file.canRead(count), b = file.bytes(count);
+	// The cursor only moves past complete data, i.e. incomplete data at the end of the file is read again.
+	if(!complete) file.seek(start);
+	else if(swap) for(let i = 0; i + 1 < count; i += 2) [b[i], b[i + 1]] = [b[i + 1], b[i]];
 	return b;
 }
 
-/** Decodes note and instrument of a pattern entry. The effect is found in data[2] & 0x0F and data[3]. */
-function readPatternEntry(data: Uint8Array, m: ModCommand): void {
-	const table = ProTrackerPeriodTable;
-	const period = ((data[0] & 0x0F) << 8) | data[1];
-	let note: number = D.NOTE_NONE;
-	if(period > 0 && period !== 0xFFF) {
-		note = table.length + 23 + D.NOTE_MIN;
-		for(let i = 0; i < table.length; i++) {
-			if(period >= table[i]) {
-				if(period !== table[i] && i !== 0 && table[i - 1] - period < period - table[i]) {
-					note = i + 23 + D.NOTE_MIN;
-				} else {
-					note = i + 24 + D.NOTE_MIN;
-				}
+/** His Master's Noise "Mupp" instrument extensions: 28 short waveforms and a script are stored in a pattern. */
+function loadMuppInstruments(file: FileReader, snd: SoundFile): void {
+	let muppCount = 0;
+	for(let i = 1; i <= 31; i++) {
+		file.seek(20 + (i - 1) * 30);
+		if(!file.magic('Mupp')) continue;
+		if(!snd.m_nInstruments) {
+			snd.m_playBehaviour[D.kMODSampleSwap] = 1;
+			snd.m_nInstruments = 31;
+			for(let j = 1; j <= 31; j++) {
+				const ins = (snd.Instruments[j] = new ModInstrument(j));
+				ins.name = snd.Samples[j].name;
+			}
+		}
+		const [muppPattern, loopStart, loopEnd] = file.exact(3);
+		file.seek(1084 + 1024 * muppPattern);
+		const startSample = snd.m_nSamples + 1;
+		snd.setNumSamples(snd.m_nSamples + 28);
+		for(let j = startSample; j <= snd.m_nSamples; j++) {
+			const smp = snd.Samples[j];
+			smp.nLength = smp.nLoopEnd = 32;
+			smp.nFineTune = snd.Samples[i].nFineTune;
+			smp.nVolume = snd.Samples[i].nVolume;
+			smp.uFlags = D.CHN_LOOP;
+			readSample(smp, file, { bits: 8, stereo: false, encoding: 'signed' });
+		}
+		const ins = snd.Instruments[i]!;
+		ins.Keyboard.fill(startSample);
+		const events: SynthEvent[] = [];
+		const waveforms = file.exact(64), volumes = file.exact(64);
+		for(let pos = 0; pos < 64; pos++) {
+			events.push(Event.Mupp_SetWaveform(muppCount, waveforms[pos], volumes[pos]));
+			if(pos === loopEnd && loopStart <= loopEnd) {
+				events.push(Event.Jump(loopStart));
 				break;
 			}
 		}
+		ins.synthScripts.push(events);
+		muppCount++;
 	}
-	m.note = note;
-	m.instr = (data[2] >> 4) | (data[0] & 0x10);
-	m.setEffect(D.CMD_NONE, 0);
-}
-
-/** Checks a pattern for bytes that cannot be part of a pattern (extended format with up to 32 instruments and any period). */
-function validatePatternData(file: FileReader, threshold: number): boolean {
-	if(!file.canRead(1024)) return false;
-	const data = file.bytes(1024);
-	let malformed = 0;
-	for(let i = 0; i < 1024; i += 4) if(data[i] & 0xE0) malformed++;
-	return malformed <= threshold;
-}
-
-function getNumPatterns(file: FileReader, snd: SoundFile, numOrders: number, totalSampleLen: number, wowSampleLen: number): number {
-	const orders = snd.Order.orders;
-	let numPatterns = 0, official = 0, illegal = 0;
-	for(let ord = 0; ord < 128; ord++) {
-		const pat = orders[ord];
-		if(pat < 128 && numPatterns <= pat) {
-			numPatterns = pat + 1;
-			if(ord < numOrders) official = numPatterns;
-		}
-		if(pat >= illegal) illegal = pat + 1;
-	}
-	orders.length = numOrders;
-
-	const start = file.position, chns = snd.GetNumChannels();
-	const fileSize = file.length & ~1;
-	const withoutPatterns = totalSampleLen + start;
-	const withOfficial = withoutPatterns + official * chns * 256;
-	if(wowSampleLen && wowSampleLen + start + numPatterns * 8 * 256 === fileSize) {
-		// Mod's Grave WOW files have the M.K. signature but are actually 8-channel files.
-		file.seek(start + numPatterns * 4 * 256);
-		if(validatePatternData(file, 16)) snd.setNumChannels(8);
-		file.seek(start);
-	} else if(numPatterns !== official && withOfficial === fileSize) {
-		file.seek(start + official * chns * 256);
-		if(!validatePatternData(file, 64)) numPatterns = official;
-		file.seek(start);
-	}
-	if(illegal > numPatterns && withoutPatterns + illegal * snd.GetNumChannels() * 256 === fileSize) {
-		numPatterns = illegal;
-	} else if(illegal >= 0xFF) {
-		for(let i = 0; i < orders.length; i++) {
-			if(orders[i] === 0xFE) orders[i] = D.PATTERNINDEX_SKIP;
-			else if(orders[i] === 0xFF) orders[i] = D.PATTERNINDEX_INVALID;
-		}
-	}
-	return numPatterns;
-}
-
-interface SampleHeader {
-	name: string;
-	length: number;
-	finetune: number;
-	volume: number;
-	loopStart: number;
-	loopLength: number;
-}
-
-function convertSample(h: SampleHeader, smp: ModSample, is4Chn: boolean): void {
-	smp.nLength = h.length * 2;
-	smp.nFineTune = MOD2XMFineTune(h.finetune & 0x0F);
-	smp.nVolume = 4 * Math.min(h.volume, 64);
-	let start = h.loopStart * 2;
-	const length = h.loopLength * 2;
-	// See if loop start is incorrect as words, but correct as bytes (like in Soundtracker modules)
-	if(length > 2 && start + length > smp.nLength && start / 2 + length <= smp.nLength) start /= 2;
-	if(smp.nLength === 2) smp.nLength = 0;
-	if(!smp.nLength) return;
-	smp.nLoopStart = Math.min(start, smp.nLength - 1);
-	smp.nLoopEnd = start + length;
-	if(smp.nLoopStart > smp.nLoopEnd || smp.nLoopEnd < 4 || smp.nLoopEnd - smp.nLoopStart < 4) smp.nLoopStart = smp.nLoopEnd = 0;
-	// Fix for most likely broken sample loops. This fixes super_sufm_-_new_life.mod (M.K.) which has a long sample which is looped from 0 to 4.
-	if(smp.nLoopEnd <= 8 && smp.nLoopStart === 0 && smp.nLength > smp.nLoopEnd && is4Chn) smp.nLoopEnd = 0;
-	if(smp.nLoopEnd > smp.nLoopStart) smp.setFlag(D.CHN_LOOP);
 }
 
 export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | null {
@@ -234,12 +155,11 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	snd.setNumSamples(31);
 	for(let i = 1; i <= 31; i++) {
 		const b = readSwapped(file, 30, swap);
-		const word = (o: number): number => (b[o] << 8) | b[o + 1];
-		const h: SampleHeader = { name: text(b.subarray(0, 22)), length: word(22), finetune: b[24], volume: b[25], loopStart: word(26), loopLength: word(28) };
+		const h = parseMODSampleHeader(b);
 		const smp = snd.Samples[i];
-		convertSample(h, smp, snd.GetNumChannels() === 4);
-		smp.name = spacePadded(h.name).replace(/[\x01-\x1F]/g, ' ');
-		invalidBytes += (h.volume > 64 ? 1 : 0) + (h.finetune > 15 ? 1 : 0) + (h.loopStart > h.length * 2 ? 1 : 0);
+		convertMODSample(h, smp, snd.GetNumChannels() === 4);
+		smp.name = cleanSampleName(h.name);
+		invalidBytes += invalidByteScore(h);
 		totalSampleLen += smp.nLength;
 		if(isHMNT) smp.nFineTune = -(((h.finetune << 3) << 24) >> 24);
 		else if(smp.nLength > 65535) hasLongSamples = true;
@@ -269,7 +189,7 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 		realOrders = 128;
 		while(realOrders > 1 && orders[realOrders - 1] === 0) realOrders--;
 	}
-	let numPatterns = getNumPatterns(file, snd, realOrders, totalSampleLen, wowSampleLen);
+	let numPatterns = getNumPatterns(file, snd, realOrders, totalSampleLen, wowSampleLen, false);
 	if(maybeWOW && snd.GetNumChannels() === 8) {
 		info.tracker = "Mod's Grave";
 		genericMultiChannel = true;
@@ -288,7 +208,7 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	snd.m_nMaxPeriod = 3424 * 4;
 	// Prevent clipping based on number of channels
 	snd.m_nSamplePreAmp = clamp(Math.trunc(256 / numChannels), 32, 128);
-	snd.m_SongFlags = 0;
+	snd.m_SongFlags = D.SONG_FORMAT_NO_VOLCOL; // SONG_ISAMIGA will be set conditionally
 	snd.ChnSettings.forEach((chn, i) => (chn.nPan = (i & 3) === 1 || (i & 3) === 2 ? 0xC0 : 0x40));
 
 	const m = new ModCommand();
@@ -301,7 +221,7 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 			let patternBreaks = 0;
 			for(let i = 0; i < numChannels * 64; i++) {
 				const d = readSwapped(file, 4, swap && pat === 0);
-				readPatternEntry(d, m);
+				decodeMODPatternEntry(d, m);
 				const command = d[2] & 0x0F, param = d[3];
 				if(m.isNote() && (m.note < D.NOTE_MIDDLEC - 12 || m.note >= D.NOTE_MIDDLEC + 24)) isNoiseTracker = onlyAmigaNotes = false;
 				if((command > 0x06 && command < 0x0A) || (command === 0x0E && param > 0x01) || (command === 0x0F && param > 0x1F)
@@ -332,7 +252,7 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 			let hasSpeedOnRow = false, hasTempoOnRow = false;
 			for(let chn = 0; chn < readChannels; chn++) {
 				const d = readSwapped(file, 4, swap && pat === 0);
-				readPatternEntry(d, m);
+				decodeMODPatternEntry(d, m);
 				let command = d[2] & 0x0F, param = d[3];
 				if(command || param) {
 					// No support for Startrekker assembly macros, and it always uses the VBlank timer.
@@ -390,7 +310,7 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	if(isInconexia) behaviour[D.kMODIgnorePanning] = 1;
 
 	let anyADPCM = false;
-	file.seek(info.patternDataOffset + readChannels * 64 * 4 * numPatterns) || file.skip(file.length);
+	file.seek(info.patternDataOffset + readChannels * 64 * 4 * numPatterns);
 	for(let i = 1; i <= 31; i++) {
 		const smp = snd.Samples[i];
 		if(!smp.nLength) continue;
@@ -407,6 +327,11 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 		readSample(smp, file, format);
 		file.seek(next);
 	}
+	// XOR with 0xDF gives the message "TakeTrackered with version 0.9E!!!!!"
+	if(numChannels <= 16 && file.magic(TAKETRACKER_MAGIC)) info.tracker = 'TakeTracker';
+	else if(isMdKd && file.magic('\0\x11\x55\x33\x22\x11') && file.canRead(3)) info.tracker = 'Tetramed'; // 3 more bytes that differ between modules and Tetramed version, purpose unknown
+
+	if(isHMNT) loadMuppInstruments(file, snd);
 
 	// ProTracker's one-shot loops and sample swapping need a silent dummy sample.
 	const dummy = snd.Samples[0];
@@ -417,17 +342,18 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 
 	// Fix VBlank MODs. Arbitrary threshold: 8 minutes.
 	if((isMdKd || magic === 'M!K!') && hasTempoCommands && !definitelyCIA) {
-		const ciaTime = snd.measureDuration();
-		if(ciaTime >= 480) {
+		const [{ duration }] = snd.GetLength(AdjustMode.None);
+		if(duration >= 480) {
 			behaviour[D.kMODVBlankTiming] = 1;
 			// If the song is even longer with VBlank timing, it was not meant to be used.
-			if(snd.measureDuration() >= ciaTime) behaviour[D.kMODVBlankTiming] = 0;
+			if(snd.GetLength(AdjustMode.None, { mode: 'seconds', seconds: duration })[0].targetReached) behaviour[D.kMODVBlankTiming] = 0;
 			else info.tracker = 'ProTracker (VBlank)';
 		}
 	}
 
+	snd.formatType = 'mod';
 	snd.formatName = `ProTracker MOD (${magic.replace(/[\0-\x1F]/g, ' ')})`;
 	snd.trackerName = info.tracker + (anyADPCM ? ' (ADPCM packed)' : '');
-	snd.charset = 'latin1';
+	snd.charset = 'amiga_no_c1';
 	return snd;
 }

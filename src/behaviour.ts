@@ -68,6 +68,42 @@ const IT_BEHAVIOUR: readonly number[] = [
 	D.kITVolColNoSlidePropagation,
 	D.kITStoppedFilterEnvAtStart,
 	D.kITCompatGxxCarryPortaWithIns,
+	D.kITUpdateSampleGlobalVol,
+];
+
+/** Active by default in modules made with OpenMPT itself. */
+const MPT_DEFAULT_BEHAVIOUR: readonly number[] = [
+	D.kPeriodsAreHertz,
+	D.kPerChannelGlobalVolSlide,
+	D.kPanOverride,
+	D.kITArpeggio,
+	D.kITPortaMemoryShare,
+	D.kITPatternLoopTargetReset,
+	D.kITFT2PatternLoop,
+	D.kITPingPongNoReset,
+	D.kITClearOldNoteAfterCut,
+	D.kITVibratoTremoloPanbrello,
+	D.kITMultiSampleBehaviour,
+	D.kITPortaTargetReached,
+	D.kITPatternLoopBreak,
+	D.kITSwingBehaviour,
+	D.kITSCxStopsSample,
+	D.kITEnvelopePositionHandling,
+	D.kITPingPongMode,
+	D.kITRealNoteMapping,
+	D.kITPortaNoNote,
+	D.kITVolColMemory,
+	D.kITFirstTickHandling,
+	D.kITClearPortaTarget,
+	D.kITSampleAndHoldPanbrello,
+	D.kITPanbrelloHold,
+	D.kITPanningReset,
+	D.kITInstrWithNoteOff,
+	D.kOPLFlexibleNoteOff,
+	D.kITDoNotOverrideChannelPan,
+	D.kITDCTBehaviour,
+	D.kOPLwithNNA,
+	D.kITPitchPanSeparation,
 ];
 
 const XM_BEHAVIOUR: readonly number[] = [
@@ -150,8 +186,10 @@ const MOD_BEHAVIOUR: readonly number[] = [
 /** All quirks that a format can have; switched on if the module was made with the original tracker. */
 export function supportedPlayBehaviour(type: number): Uint8Array {
 	const set = new Uint8Array(D.kMaxPlayBehaviours);
-	const list = type === D.MOD_TYPE_IT ? IT_BEHAVIOUR : type === D.MOD_TYPE_XM ? XM_BEHAVIOUR : type === D.MOD_TYPE_S3M ? S3M_BEHAVIOUR : MOD_BEHAVIOUR;
+	const list = type & (D.MOD_TYPE_IT | D.MOD_TYPE_MPT) ? IT_BEHAVIOUR : type === D.MOD_TYPE_XM ? XM_BEHAVIOUR
+		: type === D.MOD_TYPE_S3M ? S3M_BEHAVIOUR : MOD_BEHAVIOUR;
 	for(const b of list) set[b] = 1;
+	if(type === D.MOD_TYPE_MPT) set[D.kOPLFlexibleNoteOff] = set[D.kOPLwithNNA] = set[D.kOPLNoteOffOnNoteChange] = 1;
 	return set;
 }
 
@@ -166,6 +204,9 @@ export function defaultPlayBehaviour(type: number): Uint8Array {
 	} else if(type === D.MOD_TYPE_MOD) {
 		set.fill(0);
 		set[D.kRowDelayWithNoteDelay] = 1;
+	} else if(type === D.MOD_TYPE_MPT) {
+		set.fill(0);
+		for(const b of MPT_DEFAULT_BEHAVIOUR) set[b] = 1;
 	}
 	return set;
 }

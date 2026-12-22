@@ -2,11 +2,12 @@
 // Copyright (c) 1997-2003, Olivier Lapicque
 // BSD-3-Clause, see LICENSE.
 // TypeScript port of soundlib/UpgradeModule.cpp: compatibility with files made by older versions of OpenMPT.
-// Parts that only concern plugins, the MPTM format and the OPL synthesizer are left out.
 
+import { decodeText } from '../charset.ts';
 import * as D from '../defs.ts';
-import type { ModCommand } from '../modcommand.ts';
+import { isPcNote, type ModCommand } from '../modcommand.ts';
 import type { SoundFile } from '../module.ts';
+import { clamp } from '../util.ts';
 
 /** Playback behaviours and the OpenMPT version (as 0xAABBCCDD) that introduced them. */
 type BehaviourVersions = ReadonlyArray<readonly [behaviour: number, version: number]>;
@@ -107,6 +108,7 @@ const IT_BEHAVIOURS: BehaviourVersions = [
 	[D.kITVolColNoSlidePropagation, 0x01320203],
 	[D.kITStoppedFilterEnvAtStart, 0x01320304],
 	[D.kITCompatGxxCarryPortaWithIns, 0x01321002],
+	[D.kITUpdateSampleGlobalVol, 0x01321203],
 ];
 const XM_BEHAVIOURS: BehaviourVersions = [
 	[D.kFT2NoteOffFlags, 0x01270027],
@@ -135,12 +137,19 @@ const S3M_BEHAVIOURS: BehaviourVersions = [
 	[D.kST3TonePortaWithAdlibNote, 0x01310013],
 ];
 
+/** Plugin type "VstP" */
+const PLUGIN_VST = 0x56737450;
+/** Plugin type "DXMO" (effects of DirectX Media Objects) */
+const PLUGIN_DMO = 0x44584D4F;
+const DMO_FLANGER = 0xEFCA3D92 | 0, DMO_ECHO = 0xEF3E932C | 0;
+
 /** First release of a major version, e.g. 1.17.03.02 => 1.17.00.00 */
 const major = (version: number): number => version - (version % 0x10000);
 
 function upgradePatterns(snd: SoundFile): void {
 	const version = snd.m_dwLastSavedWithVersion, type = snd.m_nType;
 	const compatPlay = snd.m_playBehaviour[D.MSF_COMPATIBLE_PLAY] !== 0;
+	const isIT = type === D.MOD_TYPE_IT || type === D.MOD_TYPE_MPT;
 	const xmPorta6 = version < 0x01180000 || !(compatPlay && type === D.MOD_TYPE_XM);
 	const isParam = (m: ModCommand, command: number, high: number): boolean => m.command === command && (m.param & 0xF0) === high;
 
@@ -148,7 +157,7 @@ function upgradePatterns(snd: SoundFile): void {
 		if(type === D.MOD_TYPE_S3M) {
 			// Out-of-range global volume commands should be ignored in S3M. Fixed in OpenMPT 1.19 (r831).
 			if(version < 0x01190000 && m.command === D.CMD_GLOBALVOLUME) m.param = Math.min(m.param, 64);
-		} else if(type === D.MOD_TYPE_IT) {
+		} else if(isIT) {
 			if(version < 0x01170302 || (!compatPlay && version < 0x01200000)) {
 				if(m.command === D.CMD_GLOBALVOLUME) {
 					// Out-of-range global volume commands should be ignored in IT.
@@ -206,7 +215,7 @@ function upgradePatterns(snd: SoundFile): void {
 			}
 		}
 		// Volume column offset in IT and XM is bogus, unless it can be replaced by a regular offset
-		if(m.volcmd === D.VOLCMD_OFFSET && m.command === D.CMD_NONE) {
+		if(type !== D.MOD_TYPE_MPT && m.volcmd === D.VOLCMD_OFFSET && m.command === D.CMD_NONE) {
 			m.setEffect(D.CMD_OFFSET, m.vol << 3);
 			m.volcmd = D.VOLCMD_NONE;
 		}
@@ -221,6 +230,7 @@ function upgradePatterns(snd: SoundFile): void {
 		if(!pattern) continue;
 		pattern.forEach((m, row, channel) => {
 			// The pattern-wide fixes below run between the format-specific and the generic fixes, but do not interact with either.
+			if(isPcNote(m.note)) return;
 			upgrade(m);
 			if(version >= 0x01200000) return;
 			// Pattern delays used to override each other instead of adding up / the first one winning
@@ -241,9 +251,47 @@ function upgradePatterns(snd: SoundFile): void {
 	}
 }
 
+/** Fixes and compatibility settings for modules with plugins */
+function upgradePlugins(snd: SoundFile): void {
+	const version = snd.m_dwLastSavedWithVersion, behaviour = snd.m_playBehaviour;
+	const plugins = snd.m_MixPlugins.filter(plugin => plugin !== null);
+	if(version < 0x01220701) {
+		// Plugin file names are UTF-8 since OpenMPT 1.22.07.01
+		for(const plugin of plugins) {
+			const name = new TextEncoder().encode(decodeText(plugin.libraryName, 'windows-1252'));
+			plugin.libraryName = String.fromCharCode(...name.subarray(0, 63));
+		}
+	}
+	for(const plugin of plugins) {
+		if(plugin.pluginId1 !== PLUGIN_DMO) continue;
+		if(version >= 0x01270042 && version < 0x01300046 && plugin.pluginId2 === DMO_FLANGER && plugin.pluginData.length === 32) {
+			// The Flanger DMO plugin is almost identical to the Chorus... but only almost.
+			// The effect implementation was the same in OpenMPT 1.27-1.29, now it isn't anymore.
+			plugin.libraryName = 'Flanger (Legacy)';
+		}
+		if(version >= 0x01270000 && version < 0x01300600 && plugin.pluginId2 === DMO_ECHO && plugin.pluginData.length === 24) {
+			// Fix off-by-one delay length in older Echo DMO emulation
+			const view = new DataView(plugin.pluginData.buffer, plugin.pluginData.byteOffset);
+			for(const pos of [12, 16]) {
+				const delay = Math.fround(Math.fround(Math.fround(view.getFloat32(pos, true) * 2000) - 1) / 1999);
+				view.setFloat32(pos, Number.isNaN(delay) ? 0 : clamp(delay, 0, 1), true);
+			}
+		}
+	}
+	// Currently active program and bank is assumed to be 1 when starting playback
+	if(version < 0x01300054 && snd.Instruments.some(ins => ins && (ins.nMidiProgram === 1 || ins.wMidiBank === 1))) behaviour[D.kPluginDefaultProgramAndBank1] = 1;
+	// Old-style plugin tone portamento
+	if(version < 0x01310009) behaviour[D.kPluginIgnoreTonePortamento] = 1;
+	if(plugins.some(plugin => plugin.pluginId1 === PLUGIN_VST)) {
+		if(version >= 0x01170000 && version < 0x01320030) behaviour[D.kLegacyPPQpos] = 1;
+		if(version < 0x01320038) behaviour[D.kLegacyPluginNNABehaviour] = 1;
+	}
+}
+
 export function upgradeModule(snd: SoundFile): void {
 	const version = snd.m_dwLastSavedWithVersion, behaviour = snd.m_playBehaviour;
-	const isIT = snd.m_nType === D.MOD_TYPE_IT, isXM = snd.m_nType === D.MOD_TYPE_XM;
+	const isMPT = snd.m_nType === D.MOD_TYPE_MPT, isIT = snd.m_nType === D.MOD_TYPE_IT || isMPT;
+	const isXM = snd.m_nType === D.MOD_TYPE_XM, isS3M = snd.m_nType === D.MOD_TYPE_S3M;
 	const instruments = snd.Instruments.filter(ins => ins !== null);
 	const samples = snd.Samples.slice(1, snd.m_nSamples + 1);
 
@@ -260,6 +308,8 @@ export function upgradeModule(snd: SoundFile): void {
 			if(!compatIT || version < 0x01180000) ins.nPPS = halvePPS(ins.nPPS);
 			// IT compatibility 24. Short envelope loops: previously, the pitch / filter envelope loop handling was broken, the loop was shortened by a tick (like in XM).
 			if(!compatIT || version < 0x01170302) ins.PitchEnv.convert(D.MOD_TYPE_XM, snd.m_nType);
+			// If there are any plugins that can receive volume commands, enable volume bug emulation.
+			if(version >= 0x01170000 && version < 0x01170250 && ins.nMixPlug && ins.HasValidMIDIChannel()) behaviour[D.kMIDICCBugEmulation] = 1;
 			if(version < 0x01170250 && (ins.nVolSwing | ins.nPanSwing | ins.nCutSwing | ins.nResSwing)) {
 				// If there are any instruments with random variation, enable the old random variation behaviour.
 				behaviour[D.kMPTOldSwingBehaviour] = 1;
@@ -273,6 +323,14 @@ export function upgradeModule(snd: SoundFile): void {
 		// Fix old nasty broken (non-standard) MIDI configs in files.
 		snd.m_MidiCfg.upgrade();
 	}
+	if(version < 0x01200210 && version !== 0x01200000 && (isIT || isXM)) {
+		// Old pitch wheel commands were closest to sample pitch bend commands if the PWD is 13.
+		for(const ins of instruments) {
+			if(ins.nMidiChannel === D.MidiNoChannel) continue;
+			ins.midiPWD = 13;
+			behaviour[D.kOldMIDIPitchBends] = 1;
+		}
+	}
 	if(version < 0x01220312 && version !== 0x01220000 && isIT && (behaviour[D.MSF_COMPATIBLE_PLAY] || behaviour[D.kMPTOldSwingBehaviour])) {
 		// The "correct" pan swing implementation did nothing if the instrument also had a pan envelope.
 		for(const ins of instruments) if(ins.nPanSwing !== 0 && (ins.PanEnv.dwFlags & D.ENV_ENABLED)) ins.nPanSwing = 0;
@@ -281,15 +339,25 @@ export function upgradeModule(snd: SoundFile): void {
 		// Between OpenMPT 1.22.07.19 and 1.23.01.04, the default mix levels of XM files were FT2-compatible.
 		snd.SetMixLevels(D.MixLevels.CompatibleFT2);
 	}
+	if(version < 0x01250007 && version !== 0x01250000) {
+		// Instrument plugins can now receive random volume variation.
+		// For old instruments, disable volume swing in case there was no sample associated.
+		for(const ins of instruments) {
+			if(ins.nMidiChannel !== D.MidiNoChannel && ins.Keyboard.every(smp => smp === 0)) ins.nVolSwing = 0;
+		}
+	}
 	if(version < 0x01260000) {
 		for(const ins of instruments) {
 			// Even after fixing it in OpenMPT 1.18, instrument PPS was only half the depth.
 			ins.nPPS = halvePPS(ins.nPPS);
 			// OpenMPT 1.18 fixed the depth of random pan in compatible mode, OpenMPT 1.26 in normal mode.
 			if(!compatIT || version < 0x01180000) ins.nPanSwing = (ins.nPanSwing + 3) >> 2;
+			// Before OpenMPT 1.26, it was possible to trigger MIDI notes using channel plugins if the instrument had a valid MIDI channel.
+			if(!ins.nMixPlug && ins.HasValidMIDIChannel() && version >= 0x01170000) behaviour[D.kMIDINotesFromChannelPlugin] = 1;
 		}
 	}
 	if(version < 0x01280012 && instruments.some(ins => ins.VolEnv.nReleaseNode !== D.ENV_RELEASE_NODE_UNSET)) behaviour[D.kLegacyReleaseNode] = 1;
+	if(version < 0x01280304 && instruments.some(({ pluginVolumeHandling: v }) => v === D.PLUGIN_VOLUMEHANDLING_MIDI || v === D.PLUGIN_VOLUMEHANDLING_DRYWET)) behaviour[D.kMIDIVolumeOnNoteOffBug] = 1;
 	if(version < 0x01300054 && samples.some(smp => smp.HasSampleData() && (smp.uFlags & (D.CHN_PINGPONGLOOP | D.CHN_PINGPONGSUSTAIN)))) behaviour[D.kImprecisePingPongLoops] = 1;
 
 	upgradePatterns(snd);
@@ -306,7 +374,7 @@ export function upgradeModule(snd: SoundFile): void {
 			if(version < major(v) || (version > major(v) && version < v)) behaviour[b] = 0;
 		}
 	} else {
-		for(const [b, v] of isXM ? XM_BEHAVIOURS : S3M_BEHAVIOURS) if(version < v) behaviour[b] = 0;
+		for(const [b, v] of isXM ? XM_BEHAVIOURS : isS3M ? S3M_BEHAVIOURS : []) if(version < v) behaviour[b] = 0;
 	}
 	if(isXM && version < 0x01190000) {
 		// This bug was introduced sometime between 1.18.03.00 and 1.19.01.00
@@ -340,4 +408,11 @@ export function upgradeModule(snd: SoundFile): void {
 			behaviour[D.kReleaseNodePastSustainBug] = 1;
 		}
 	}
+	if((isMPT || isS3M) && samples.some(smp => smp.uFlags & D.CHN_ADLIB)) {
+		if(isMPT && snd.m_nInstruments && version >= 0x01280020 && version <= 0x01290055) behaviour[D.kOPLNoResetAtEnvelopeEnd] = 1;
+		if(version <= 0x01300034 && version !== 0x01300000) behaviour[D.kOPLNoteOffOnNoteChange] = 0;
+		if(isS3M && version < 0x01290000) behaviour[D.kOPLRealRetrig] = 1;
+		else if(!isS3M) behaviour[D.kOPLRealRetrig] = 0;
+	}
+	if((isIT || isXM) && snd.m_MixPlugins.some(plugin => plugin?.isValid())) upgradePlugins(snd);
 }

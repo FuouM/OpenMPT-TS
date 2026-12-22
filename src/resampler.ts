@@ -7,7 +7,8 @@ import { clamp, roundHalfAway } from './util.ts';
 
 const PHASES = 4096;
 
-function izero(y: number): number {
+/** Modified Bessel function of the first kind and order zero. */
+export function izero(y: number): number {
 	let s = 1, ds = 1, d = 0;
 	do {
 		d += 2;
