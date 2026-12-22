@@ -5,13 +5,13 @@
 import { type Charset, encodeText } from '../charset.ts';
 import * as D from '../defs.ts';
 import {
-	autotuneSample, CLEANUP_PRESETS, cleanupSong, clipboard, getEnvelope, importInstrument, importSample, type NewSongType, pattern as ops, readInstrumentFile, readSampleFile,
+	autotuneSample, CLEANUP_PRESETS, cleanupSong, clipboard, EXPRESSION_HELP, getEnvelope, importInstrument, importSample, noteName, pattern as ops, readInstrumentFile, readSampleFile,
 	sample as wave, generateSample, type SongDocument, stretchSample,
 } from '../editor/index.ts';
 import { type InstrumentEnvelope, ModInstrument } from '../instrument.ts';
 import { findPluginType, pluginParameters, PLUGINS } from '../plugins/manager.ts';
 import type { PluginParameterInfo } from '../plugins/parameters.ts';
-import { CommandError, parseCell, parseSpan, readInput, SONG_FORMATS, splitRow, UsageError } from './common.ts';
+import { CommandError, parseCell, parseSpan, readInput, SONG_FORMATS, type SongFormat, splitRow, UsageError } from './common.ts';
 import { specsOf } from './view.ts';
 
 type Json = unknown;
@@ -63,8 +63,8 @@ class Fields {
 		if(value === undefined) throw new CommandError(`"${this.path}${key}" is missing`);
 		return value;
 	}
-	/** Like `object`, but the setting can also be switched off with `false`. */
-	objectOrOff(key: string): Fields | false | undefined { return this.values[key] === false ? this.get(key, () => true, '') : this.object(key); }
+	/** Like `object`, but the setting can also be switched on and off. */
+	objectOrOff(key: string): Fields | boolean | undefined { return typeof this.values[key] === 'boolean' ? this.get(key, () => true, '') : this.object(key); }
 	/** Call this after all fields have been read. */
 	finish(): void {
 		const unknown = Object.keys(this.values).find(key => !this.known.has(key));
@@ -79,11 +79,19 @@ interface Operation {
 	run: (doc: SongDocument, f: Fields) => string;
 }
 
+/** The pattern that was created or changed last by a `pattern` operation, which is the default for others */
+const lastPattern = new WeakMap<SongDocument, number>();
 const patternOf = (doc: SongDocument, f: Fields): number => {
-	const index = f.required(f.integer('pattern', 0, Math.max(0, doc.snd.Patterns.length - 1)), 'pattern');
+	const index = f.required(f.integer('pattern', 0, Math.max(0, doc.snd.Patterns.length - 1)) ?? lastPattern.get(doc), 'pattern');
 	doc.getPattern(index);
 	return index;
 };
+function orderOf(doc: SongDocument, v: Json): number {
+	if(v === '-') return D.PATTERNINDEX_INVALID;
+	if(v === '+' && doc.specs.hasIgnoreIndex) return D.PATTERNINDEX_SKIP;
+	if(typeof v !== 'number' || !doc.snd.Patterns[v]) throw new CommandError(`${describe(v)} in the order list is not an existing pattern`);
+	return v;
+}
 const selectionOf = (doc: SongDocument, f: Fields, pat: number): ops.Selection => {
 	const pattern = doc.getPattern(pat), rows = f.span('rows', 0, pattern.numRows - 1), channels = f.span('channels', 1, pattern.numChannels);
 	return { firstRow: rows[0], lastRow: rows[1], firstChannel: channels[0] - 1, lastChannel: channels[1] - 1, firstColumn: ops.Column.Note, lastColumn: ops.Column.Param };
@@ -107,6 +115,7 @@ function setLoop(doc: SongDocument, index: number, f: Fields, key: 'loop' | 'sus
 	const fields = f.objectOrOff(key), sustain = key === 'sustainLoop', { nLength } = doc.snd.Samples[index];
 	if(fields === undefined) return;
 	if(!fields) return wave.setLoop(doc, index, { enabled: false }, sustain);
+	if(fields === true) return wave.setLoop(doc, index, { start: 0, end: nLength, enabled: true }, sustain);
 	const start = fields.integer('start', 0, nLength) ?? 0, end = fields.integer('end', 1, nLength) ?? nLength, pingpong = fields.boolean('pingpong') ?? false;
 	fields.finish();
 	if(start >= end) throw new CommandError(`The end of "${key}" must be after its start`);
@@ -169,18 +178,40 @@ function addInstrument(doc: SongDocument, sample: number): number {
 /** Converts a value in the unit of a plugin parameter, or one of its choices, to the internal range from 0 to 1. */
 export function parameterValue(info: PluginParameterInfo, value: number | string): number {
 	const steps = info.steps ?? 10000, scale = info.steps === undefined ? steps : info.scale ?? steps, at = (i: number): string => info.display(i / scale);
-	let best = -1, distance = Infinity;
+	let best = -1, distance = Infinity, min = Infinity, max = -Infinity;
 	for(let i = 0; i <= steps; i++) {
 		const text = at(i), d = typeof value === 'number' ? Math.abs(Number.parseFloat(text) - value) : text.toLowerCase() === value.toLowerCase() ? 0 : Infinity;
+		if(typeof value === 'number') [min, max] = [Math.min(min, Number.parseFloat(text) || 0), Math.max(max, Number.parseFloat(text) || 0)];
 		if(d < distance) [best, distance] = [i, d];
 	}
 	// Displayed numbers are rounded.
-	if(best < 0 || (typeof value === 'number' && (best === 0 || best === steps) && distance > 0.01 * Math.max(1, Math.abs(value)))) throw new CommandError(`"${info.name}" must be ${parameterRange(info)}, not ${describe(value)}`);
+	if(best < 0 || (typeof value === 'number' && (value < min - 0.01 || value > max + 0.01))) throw new CommandError(`"${info.name}" must be ${parameterRange(info)}, not ${describe(value)}`);
 	return best / scale;
 }
 export function parameterRange(info: PluginParameterInfo): string {
 	const { steps, scale = steps } = info, texts = Array.from({ length: (steps ?? 1) + 1 }, (_, i) => info.display(i / (scale ?? 1)));
 	return texts.some(t => Number.isNaN(Number.parseFloat(t))) && steps !== undefined ? [...new Set(texts)].join(', ') : `from ${texts[0]} to ${texts.at(-1)}${info.label && ` ${info.label}`}`;
+}
+
+/** Converts a song and also reports what the format cannot store at all, which the tracker does not mention. */
+export function convertSong(doc: SongDocument, format: SongFormat): string[] {
+	const { snd } = doc, instruments = (test: (ins: ModInstrument) => boolean): number[] => snd.Instruments.flatMap((ins, i) => (ins && test(ins) ? [i] : [])), enabled = (env: InstrumentEnvelope): boolean => (env.dwFlags & D.ENV_ENABLED) !== 0;
+	const lost: string[] = [], list = (what: string, items: readonly number[]): void => { if(items.length) lost.push(`${what}: ${items.join(' ')}`); };
+	const isMod = format === 'mod', isIT = format === 'it' || format === 'mptm';
+	if(!isIT) {
+		if(isMod || format === 's3m') {
+			list('Volume or panning envelopes are lost in instruments', instruments(ins => enabled(ins.VolEnv) || enabled(ins.PanEnv)));
+			if(snd.m_MixPlugins.some(p => p?.isValid())) lost.push('The plugins are lost.');
+		}
+		list('Pitch or filter envelopes are lost in instruments', instruments(ins => enabled(ins.PitchEnv)));
+		list('New note actions are lost in instruments', instruments(ins => ins.nNNA !== D.NewNoteAction.NoteCut));
+		list('Filter settings are lost in instruments', instruments(ins => ins.IsCutoffEnabled() || ins.IsResonanceEnabled()));
+	}
+	if(isMod) {
+		list('Samples are converted to 8 bits', snd.Samples.flatMap((smp, i) => (i && i <= snd.m_nSamples && smp.HasSampleData() && smp.is16Bit ? [i] : [])));
+		list('Patterns that do not have 64 rows', snd.Patterns.flatMap((p, i) => (p && p.numRows !== 64 ? [i] : [])));
+	}
+	return [...doc.convert(format), ...lost];
 }
 
 const NNA = ['cut', 'continue', 'off', 'fade'] as const;
@@ -224,7 +255,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 		},
 	},
 	pattern: {
-		help: '{pattern, rows, name, copyOf: pattern} creates or changes a pattern; without "pattern", the next free number is used',
+		help: '{pattern, rows, name, copyOf: pattern} creates or changes a pattern; without "pattern", the next free number is used. Operations after it use this pattern if they have no "pattern" field',
 		run(doc, f) {
 			const { snd, specs } = doc, wanted = f.integer('pattern', 0, specs.patternsMax - 1), copyOf = f.integer('copyOf', 0, Math.max(0, snd.Patterns.length - 1));
 			const rows = f.integer('rows', specs.patternRowsMin, specs.patternRowsMax), name = f.string('name');
@@ -243,6 +274,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 				if(!specs.hasPatternNames) throw new CommandError('The format does not support pattern names');
 				doc.setPatternProperties(index, { name: encode(doc, name) });
 			}
+			lastPattern.set(doc, index);
 			return `Pattern ${index} has ${doc.getPattern(index).numRows} rows`;
 		},
 	},
@@ -251,6 +283,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 		run(doc, f) {
 			const index = patternOf(doc, f);
 			doc.removePattern(index);
+			lastPattern.delete(doc);
 			return `Pattern ${index} removed`;
 		},
 	},
@@ -296,11 +329,24 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 		},
 	},
 	transpose: {
-		help: '{pattern, rows, channels, semitones}',
+		help: '{pattern, rows, channels, semitones} changes all notes in the block, so leave out the channels with drums',
 		run(doc, f) {
-			const pat = patternOf(doc, f), semitones = f.required(f.integer('semitones', -120, 120), 'semitones');
-			ops.transpose(doc, pat, selectionOf(doc, f, pat), semitones);
+			const pat = patternOf(doc, f), semitones = f.required(f.integer('semitones', -120, 120), 'semitones'), sel = selectionOf(doc, f, pat), { noteMin, noteMax } = specsOf(doc);
+			for(let row = sel.firstRow; row <= sel.lastRow; row++) for(let chn = sel.firstChannel; chn <= sel.lastChannel; chn++) {
+				const { note } = doc.getPattern(pat).get(row, chn);
+				if(note >= D.NOTE_MIN && note <= D.NOTE_MAX && (note + semitones < noteMin || note + semitones > noteMax)) throw new CommandError(`${noteName(note)} in row ${row}, channel ${chn + 1} would be out of range`);
+			}
+			ops.transpose(doc, pat, sel, semitones);
 			return `Pattern ${pat} transposed by ${semitones}`;
+		},
+	},
+	amplify: {
+		help: '{pattern, rows, channels, percent, fadeIn: start percent, fadeOut: end percent} changes the volume of the notes by writing volume commands; 63 percent = -4 dB',
+		run(doc, f) {
+			const pat = patternOf(doc, f), factor = f.number('percent', 0, 1000), fadeIn = f.number('fadeIn', 0, 1000), fadeOut = f.number('fadeOut', 0, 1000);
+			if(factor === undefined && fadeIn === undefined && fadeOut === undefined) f.required(factor, 'percent');
+			ops.amplify(doc, pat, selectionOf(doc, f, pat), { factor, fadeIn, fadeOut });
+			return `Volume of part of pattern ${pat} changed`;
 		},
 	},
 	interpolate: {
@@ -322,12 +368,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 	orders: {
 		help: '{orders: [0, 1, 1, "+", "-"]} replaces the order list; "+" is skipped and "-" ends the song',
 		run(doc, f) {
-			const { snd, specs } = doc, list = f.required(f.list('orders'), 'orders').map(v => {
-				if(v === '-') return D.PATTERNINDEX_INVALID;
-				if(v === '+' && specs.hasIgnoreIndex) return D.PATTERNINDEX_SKIP;
-				if(typeof v !== 'number' || !snd.Patterns[v]) throw new CommandError(`${describe(v)} in the order list is not an existing pattern`);
-				return v;
-			});
+			const { snd, specs } = doc, list = f.required(f.list('orders'), 'orders').map(v => orderOf(doc, v));
 			if(!list.length || list.length > specs.ordersMax) throw new CommandError(`The order list must have 1 to ${specs.ordersMax} items`);
 			doc.edit('Change Orders', 'orders', () => {
 				snd.Order.orders.splice(0, Infinity, ...list);
@@ -336,12 +377,38 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 			return `The order list has ${list.length} items`;
 		},
 	},
+	insertOrders: {
+		help: '{position, orders: [2, 3]} inserts patterns into the order list',
+		run(doc, f) {
+			const { snd } = doc, position = f.integer('position', 0, snd.Order.length) ?? snd.Order.length, list = f.required(f.list('orders'), 'orders').map(v => orderOf(doc, v));
+			if(doc.insertOrders(position, list) < list.length) throw new CommandError(`The order list can only have ${doc.specs.ordersMax} items`);
+			return `The order list has ${snd.Order.length} items`;
+		},
+	},
+	removeOrders: {
+		help: '{position, count} removes items from the order list',
+		run(doc, f) {
+			const { length } = doc.snd.Order, position = f.required(f.integer('position', 0, length - 1), 'position'), count = f.integer('count', 1, length - position) ?? 1;
+			doc.removeOrders(position, position + count - 1);
+			return `The order list has ${doc.snd.Order.length} items`;
+		},
+	},
+	swapOrders: {
+		help: '{position, with: position} exchanges two items of the order list',
+		run(doc, f) {
+			const { orders } = doc.snd.Order, a = f.required(f.integer('position', 0, orders.length - 1), 'position'), b = f.required(f.integer('with', 0, orders.length - 1), 'with'), [first, second] = [orders[a], orders[b]];
+			doc.setOrder(a, second);
+			doc.setOrder(b, first);
+			return `Orders ${a} and ${b} swapped`;
+		},
+	},
 	sample: {
 		help: '{sample, file, wave: sine|square|pulse25|pulse12|saw|triangle|noise, expression, length: frames, rate: Hz for C-5, tune: true, name, volume: 0-64, globalVolume: 0-64, pan: 0-256, transpose: semitones, '
 			+ 'loop: {start, end, pingpong} or false, sustainLoop} loads, generates or changes a sample; without "sample", a new one is added. '
-			+ 'A wave is a single cycle with a length of 64 by default and a pitch of C-5 = 261.6 Hz. "tune" corrects the pitch of any sample.',
+			+ 'A wave is a single cycle with a length of 64 by default and a pitch of C-5 = 261.6 Hz. It is looped; other samples only if you set "loop" (true = everything). "tune" corrects the pitch of any sample. '
+			+ `The result of an expression should be between -1 and 1. It is calculated for every frame and can use + - * / % ^ and comparisons, _pi, _e, and:${EXPRESSION_HELP.map(e => `\n        ${e.name}: ${e.description}`).join('')}`,
 		run(doc, f) {
-			const index = sampleSlot(doc, f), file = f.string('file'), shape = f.choice('wave', Object.keys(WAVES)), expression = f.string('expression') ?? (shape && WAVES[shape]);
+			const index = sampleSlot(doc, f), notes: string[] = [], globalVolume = f.integer('globalVolume', 0, 64), file = f.string('file'), shape = f.choice('wave', Object.keys(WAVES)), expression = f.string('expression') ?? (shape && WAVES[shape]);
 			const rate = f.number('rate', 1, 9999999), name = f.string('name'), volume = f.number('volume', 0, 64), length = f.integer('length', 1, 20000000), transpose = f.number('transpose', -120, 120);
 			if(file !== undefined && expression !== undefined) throw new CommandError('A sample needs either "file" or "wave" or "expression"');
 			if(file !== undefined) {
@@ -350,7 +417,16 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 				importSample(doc, index, source);
 			} else if(expression !== undefined) {
 				const frames = length ?? (shape === 'noise' ? 16384 : shape ? 64 : f.required<number>(undefined, 'length'));
-				generateSample(doc, index, { expression, length: frames, rate: rate ?? (shape && shape !== 'noise' ? Math.round(261.6256 * frames) : 44100), clipping: 'clip', random: seededRandom(index) });
+				try {
+					generateSample(doc, index, { expression, length: frames, rate: rate ?? (shape && shape !== 'noise' ? Math.round(261.6256 * frames) : 44100), clipping: 'clip', random: seededRandom(index) });
+				} catch(e) {
+					throw new CommandError(`${(e as Error).message} See "openmpt-ts ops sample" for the names that can be used.`);
+				}
+				if(!shape || shape === 'noise') wave.setLoop(doc, index, { enabled: false });
+				const data = wave.waveform(doc.snd.Samples[index]);
+				let limited = 0;
+				for(const v of data) if(Math.abs(v) >= 32767) limited++;
+				if(!shape && limited > data.length / 100) notes.push(`${Math.round((limited / data.length) * 100)}% of it was limited to the range from -1 to 1`);
 			}
 			if(file === undefined && length !== undefined && expression === undefined) throw new CommandError('"length" is only for generated samples. Use "process" to change the length.');
 			const pan = f.integer('pan', 0, 256);
@@ -364,13 +440,13 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 			}
 			wave.setSampleProperties(doc, index, {
 				...(name === undefined ? {} : { name: encode(doc, name) }), ...(rate === undefined || usesFinetune ? {} : { nC5Speed: rate }), ...(volume === undefined ? {} : { nVolume: Math.round(volume * 4) }),
-				...(pan === undefined ? {} : { nPan: pan, usePanning: true }), ...(f.has('globalVolume') ? { nGlobalVol: f.integer('globalVolume', 0, 64) } : {}),
+				...(pan === undefined ? {} : { nPan: pan, usePanning: true }), ...(globalVolume === undefined ? {} : { nGlobalVol: globalVolume }),
 			});
 			if(f.boolean('tune') && autotuneSample(doc, index) === null) throw new CommandError('No pitch was found in the sample');
 			if(transpose) wave.transposeSample(doc, index, transpose);
 			setLoop(doc, index, f, 'loop');
 			setLoop(doc, index, f, 'sustainLoop');
-			return `Sample ${index} has ${doc.snd.Samples[index].nLength} frames`;
+			return [`Sample ${index} has ${doc.snd.Samples[index].nLength} frames`, ...notes].join('. ');
 		},
 	},
 	process: {
@@ -411,8 +487,8 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 		},
 	},
 	instrument: {
-		help: '{instrument, file, sample, name, globalVolume: 0-64, fadeOut: 0-65536, pan: 0-256, newNoteAction: cut|continue|off|fade, cutoff: 0-127, resonance: 0-127, plugin: slot, '
-			+ 'volumeEnvelope: {points: [[tick, 0-64], ...], loop: [first, last point], sustain: [first, last point]}, panningEnvelope, pitchEnvelope: {..., filter}, map: [{from: "C-0", to: "B-9", sample, play: "C-5"}]} '
+		help: '{instrument, file, sample, name, globalVolume: 0-64, fadeOut: 0-65536 (speed after note off or fade; 1024 = 32 ticks, 0 = none), pan: 0-256, newNoteAction: cut|continue|off|fade, cutoff: 0-127, resonance: 0-127, plugin: slot, '
+			+ 'volumeEnvelope: {points: [[tick, 0-64], ...], loop: [first, last point], sustain: [first, last point]}, panningEnvelope and pitchEnvelope: the same, but 32 is the centre (pitch: 2 = 1 semitone; with filter: true, 0-64 is the filter cutoff), midiChannel: 1-16, midiProgram: 1-128 (for MIDI export; with channel 10, the key of the drum), map: [{from: "C-0", to: "B-9", sample, play: "C-5"}]} '
 			+ 'loads, creates or changes an instrument. Without instruments, patterns use the sample numbers directly. If the song already has notes, adding the first instrument turns all samples into instruments with the same numbers.',
 		run(doc, f) {
 			const { snd, specs } = doc, wanted = f.integer('instrument', 1, specs.instrumentsMax), file = f.string('file'), smp = f.integer('sample', 0, snd.m_nSamples);
@@ -429,6 +505,8 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 			}
 			doc.edit('Instrument Properties', `instrument:${index}`, () => {
 				const ins = snd.Instruments[index]!, name = f.string('name'), nna = f.choice('newNoteAction', NNA), pan = f.integer('pan', 0, 256), cutoff = f.integer('cutoff', 0, 127), resonance = f.integer('resonance', 0, 127);
+				ins.nMidiChannel = f.integer('midiChannel', 1, 16) ?? ins.nMidiChannel;
+				ins.nMidiProgram = f.integer('midiProgram', 0, 128) ?? ins.nMidiProgram;
 				if(smp !== undefined) ins.Keyboard.fill(smp);
 				if(name !== undefined) ins.name = encode(doc, name).slice(0, specs.instrNameLengthMax);
 				ins.nGlobalVol = f.integer('globalVolume', 0, 64) ?? ins.nGlobalVol;
@@ -499,7 +577,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
 	convert: {
 		help: `{format: ${SONG_FORMATS.join('|')}}`,
 		run(doc, f) {
-			const format = f.required(f.choice('format', SONG_FORMATS), 'format'), warnings = doc.convert(format as Exclude<NewSongType, 'mod-pc'>);
+			const format = f.required(f.choice('format', SONG_FORMATS), 'format'), warnings = convertSong(doc, format);
 			return [`Converted to ${format}`, ...warnings].join('. ').replace(/\.\./g, '.');
 		},
 	},

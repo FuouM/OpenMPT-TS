@@ -4,12 +4,12 @@
 // Command line program. It is made for people and for programs such as AI agents: every command can write JSON and never asks questions.
 
 import { parseArgs, type ParseArgsConfig } from 'node:util';
-import { analyze, check, problemText } from './cli/analyze.ts';
-import { CommandError, formatOfPath, loadSong, parseInteger, parseNumber, parseSpan, readInput, round, SONG_FORMATS, type SongFormat, UsageError, writeOutput } from './cli/common.ts';
-import { applyOperations, OPERATIONS, parseOperations } from './cli/edit.ts';
+import { analyze, analyzeAudio, check, problemText } from './cli/analyze.ts';
+import { CommandError, formatOfPath, loadSong, parseInteger, parseNumber, parseSpan, readAudio, readInput, round, SONG_FORMATS, type SongFormat, UsageError, writeOutput } from './cli/common.ts';
+import { applyOperations, convertSong, OPERATIONS, parseOperations } from './cli/edit.ts';
 import { drawAudio } from './cli/picture.ts';
 import { info, listEffects, listPlugins, listInstruments, listPatterns, listSamples, type Result, showPattern } from './cli/view.ts';
-import { exportInstrument, exportMidi, exportSample, normalizeAudio, renderSong, type RenderOptions, SongDocument } from './editor/index.ts';
+import { defaultMidiInstruments, exportInstrument, exportMidi, exportSample, normalizeAudio, renderSong, type RenderOptions, SongDocument } from './editor/index.ts';
 import type { Interpolation } from './module.ts';
 import { encodeWav } from './wav.ts';
 
@@ -41,6 +41,9 @@ const RENDER_HELP = `  --subsong <n>            Subsong as listed by "info" (def
   --interpolation <mode>   nearest, linear, cubic or sinc (default: sinc)
   --separation <percent>   Stereo separation from 0 to 200 (default: 100)`;
 
+/** Audio of the input if it is a WAV file */
+const wavInput = (c: Context): ReturnType<typeof readAudio> => (/\.wav$/i.test(c.args[0]) ? readAudio(readInput(c.args[0])) : null);
+
 /** Order list and the first position of a subsong */
 function subsong(doc: SongDocument, c: Context): { sequence: number; startOrder: number; startRow: number } {
 	const songs = doc.snd.GetAllSubSongs(), index = parseInteger(c.text('subsong'), '--subsong') ?? 0;
@@ -48,7 +51,7 @@ function subsong(doc: SongDocument, c: Context): { sequence: number; startOrder:
 }
 const fail = (message: string): never => { throw new CommandError(message); };
 
-function renderOptions(doc: SongDocument, c: Context): RenderOptions & { sampleRate: number } {
+function renderOptions(doc: SongDocument, c: Context): RenderOptions & { sampleRate: number; maxSeconds: number } {
 	const { snd } = doc, { sequence, startOrder } = subsong(doc, c), { length } = snd.Sequences[sequence], interpolation = c.text('interpolation'), modes = ['nearest', 'linear', 'cubic', 'sinc'];
 	if(interpolation !== undefined && !modes.includes(interpolation)) throw new UsageError(`--interpolation must be one of ${modes.join(', ')}`);
 	const channel = parseInteger(c.text('channel'), '--channel', 1, snd.GetNumChannels()), separation = parseNumber(c.text('separation'), '--separation', 0, 200);
@@ -61,6 +64,10 @@ function renderOptions(doc: SongDocument, c: Context): RenderOptions & { sampleR
 	};
 }
 
+const songAudio = (c: Context): { audio: Float32Array; sampleRate: number } => {
+	const doc = loadSong(c.args[0]), options = renderOptions(doc, c);
+	return { audio: renderSong(doc.snd, options), sampleRate: options.sampleRate };
+};
 function render(c: Context): Result {
 	const [input, output] = c.args, doc = loadSong(input), options = renderOptions(doc, c), audio = renderSong(doc.snd, options);
 	if(c.on('normalize')) normalizeAudio(audio);
@@ -81,36 +88,37 @@ function save(doc: SongDocument, output: string, c: Context, messages: string[])
 /** Converts a document to the format of a file name, or the given one, and returns the warnings. */
 function convertFor(doc: SongDocument, output: string, format = formatOfPath(output) as string | undefined): string[] {
 	if(format === undefined) {
-		if(output === '-') return doc.convert(doc.snd.GetBestSaveFormat() === doc.snd.m_nType ? doc.specs.fileExtension as SongFormat : 'it');
+		if(output === '-') return convertSong(doc, doc.snd.GetBestSaveFormat() === doc.snd.m_nType ? doc.specs.fileExtension as SongFormat : 'it');
 		throw new UsageError(`The name of the output file must end with one of ${SONG_FORMATS.map(f => `.${f}`).join(', ')}, or use --format`);
 	}
 	if(!SONG_FORMATS.includes(format as SongFormat)) throw new UsageError(`Unknown format "${format}". Choose one of ${SONG_FORMATS.join(', ')}.`);
 	// Other formats have a type that can also be saved, but not with the same extension.
-	return doc.snd.formatType === format ? [] : doc.convert(format as SongFormat);
+	return doc.snd.formatType === format ? [] : convertSong(doc, format as SongFormat);
 }
 
 const view = (summary: string, fn: (doc: SongDocument) => Result): Command => ({ usage: '<module>', summary, args: [1, 1], run: c => fn(loadSong(c.args[0])) });
 
 const COMMANDS: Readonly<Record<string, Command>> = {
 	info: view('Show the title, length, order list, message and other properties', info),
-	patterns: view('List the patterns', listPatterns),
+	patterns: view('List the patterns with their effects', listPatterns),
 	samples: view('List the samples', listSamples),
 	instruments: view('List the instruments with their envelopes', listInstruments),
 	show: {
 		usage: '<module> [options]', summary: 'Show the content of a pattern', args: [1, 1],
 		details: `  --pattern <n>            Pattern number
   --order <n>              Position in the order list (instead of --pattern)
+  --time <seconds>         What is played at this time (instead of --pattern)
   --rows <first-last>      Rows (from 0)
   --channels <first-last>  Channels (from 1)
   --describe               Explain the effects in words
   --skip-empty             Leave out empty rows`,
-		options: { pattern: text, order: text, rows: text, channels: text, describe: flag, 'skip-empty': flag },
+		options: { pattern: text, order: text, time: text, rows: text, channels: text, describe: flag, 'skip-empty': flag },
 		run: c => showPattern(loadSong(c.args[0]), {
-			pattern: parseInteger(c.text('pattern'), '--pattern'), order: parseInteger(c.text('order'), '--order'), rows: c.text('rows'), channels: c.text('channels'), describe: c.on('describe'), skipEmpty: c.on('skip-empty'),
+			pattern: parseInteger(c.text('pattern'), '--pattern'), order: parseInteger(c.text('order'), '--order'), time: parseNumber(c.text('time'), '--time'), rows: c.text('rows'), channels: c.text('channels'), describe: c.on('describe'), skipEmpty: c.on('skip-empty'),
 		}),
 	},
 	effects: {
-		usage: '<format>', summary: 'List the limits, volume commands and effects of a format (mod, s3m, xm, it, mptm)', args: [1, 1],
+		usage: '<format>', summary: 'List the limits and explain the volume commands and effects of a format (mod, s3m, xm, it, mptm)', args: [1, 1],
 		run: c => listEffects(c.args[0].toLowerCase() as SongFormat),
 	},
 	plugins: {
@@ -119,15 +127,19 @@ const COMMANDS: Readonly<Record<string, Command>> = {
 	},
 	analyze: {
 		usage: '<module> [options]', summary: 'Measure loudness, clipping, balance, frequencies and silence', args: [1, 1],
-		details: `  --channels               Measure every channel separately, too
-  --subsong <n>            Subsong as listed by "info" (default: 0)
-  --max-seconds <s>        Stop after this time (default: 3600)
+		details: `  --channels               Measure every channel separately, too (takes longer)
+${RENDER_HELP}
 
-"stereo" is the correlation of both sides: 1 = mono, 0 = unrelated, -1 = opposite phase. "balance" is from -100 (left) to 100 (right).`,
-		options: { channels: flag, subsong: text, 'max-seconds': text },
+The module can also be a WAV file, which is measured as it is.
+"stereo" is the correlation of both sides: 1 = mono, 0 = unrelated, -1 = opposite phase.
+"balance" compares the energy of both sides: -100 = only left, 0 = centre, 100 = only right. A channel with pan 90 of 256 is at about -57.
+"low", "mid" and "high" are the parts of the energy in the frequency bands.`,
+		options: { ...RENDER, channels: flag },
 		run: c => {
+			const wav = wavInput(c);
+			if(wav) return analyzeAudio(wav.audio, wav.sampleRate);
 			const doc = loadSong(c.args[0]);
-			return analyze(doc, { ...subsong(doc, c), channels: c.on('channels'), maxSeconds: parseNumber(c.text('max-seconds'), '--max-seconds', 0.001, 36000) ?? 3600 });
+			return analyze(doc, { ...renderOptions(doc, c), eachChannel: c.on('channels') });
 		},
 	},
 	check: {
@@ -141,13 +153,13 @@ const COMMANDS: Readonly<Record<string, Command>> = {
 	},
 	picture: {
 		usage: '<module> <output.png> [options]', summary: 'Draw the waveform and spectrogram as an image', args: [2, 2],
-		details: `  --width <pixels>         Width of the image (default: 1200)\n${RENDER_HELP}`, options: { ...RENDER, width: text, force: flag },
+		details: `  --width <pixels>         Width of the image (default: 1200)\n${RENDER_HELP}\n\nThe upper quarter is the waveform with a full scale from -1 to 1; clipping is red. Below is the spectrogram: time from left to right over the whole duration,\n30 Hz at the bottom to 20 kHz at the top (logarithmic, so every octave has the same height), and -90 dB (dark) to 0 dB (bright). The input can also be a WAV file.`, options: { ...RENDER, width: text, force: flag },
 		run: c => {
-			const doc = loadSong(c.args[0]), options = renderOptions(doc, c), width = parseInteger(c.text('width'), '--width', 100, 8000), audio = renderSong(doc.snd, options);
+			const width = parseInteger(c.text('width'), '--width', 100, 8000), { audio, sampleRate } = wavInput(c) ?? songAudio(c);
 			if(!audio.length) fail('There is nothing to draw');
-			const data = drawAudio(audio, options.sampleRate, width);
+			const data = drawAudio(audio, sampleRate, width);
 			writeOutput(c.args[1], data, c.on('force'));
-			return written(c.args[1], data, { seconds: round(audio.length / 2 / options.sampleRate, 3) });
+			return written(c.args[1], data, { seconds: round(audio.length / 2 / sampleRate, 3) });
 		},
 	},
 	render: {
@@ -164,11 +176,13 @@ const COMMANDS: Readonly<Record<string, Command>> = {
 		},
 	},
 	midi: {
-		usage: '<module> <output.mid> [--subsong <n>]', summary: 'Export the notes as a MIDI file', args: [2, 2], options: { subsong: text, force: flag },
+		usage: '<module> <output.mid> [--subsong <n>]', summary: 'Export the notes as a MIDI file',
+		details: '  --subsong <n>            Subsong as listed by "info" (default: 0)\n\nSet "midiChannel" and "midiProgram" of the instruments with "edit" to choose the sounds. Others play notes with the default sound of the MIDI device.', args: [2, 2], options: { subsong: text, force: flag },
 		run: c => {
-			const data = exportMidi(loadSong(c.args[0]).snd, { subsong: parseInteger(c.text('subsong'), '--subsong') });
+			const { snd } = loadSong(c.args[0]), instruments = [...defaultMidiInstruments(snd)].map(([number, { channel, program }]) => ({ number, channel, program })), unset = instruments.filter(i => !i.program).map(i => i.number);
+			const data = exportMidi(snd, { subsong: parseInteger(c.text('subsong'), '--subsong') }), { data: file, text: line } = written(c.args[1], data, { instruments });
 			writeOutput(c.args[1], data, c.on('force'));
-			return written(c.args[1], data);
+			return { data: file, text: [...(unset.length ? [`${snd.m_nInstruments ? 'Instruments' : 'Samples'} without a MIDI program, which play with the default sound: ${unset.join(' ')}`] : []), line].join('\n') };
 		},
 	},
 	extract: {

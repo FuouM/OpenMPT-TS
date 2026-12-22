@@ -42,6 +42,31 @@ export function readInput(path: string): Uint8Array {
 		throw new CommandError(code === 'ENOENT' ? `File not found: ${path}` : code === 'EISDIR' ? `Not a file: ${path}` : `Cannot read ${path}: ${(e as Error).message}`);
 	}
 }
+/** Reads a WAV file as audio, as it would not be played at its original level as a module. */
+export function readAudio(data: Uint8Array): { audio: Float32Array; sampleRate: number } | null {
+	const tag = (pos: number): string => String.fromCharCode(...data.subarray(pos, pos + 4)), view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+	if(data.length < 12 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return null;
+	let format = 0, channels = 0, sampleRate = 0, bits = 0;
+	for(let pos = 12; pos + 8 <= data.length;) {
+		const id = tag(pos), start = pos + 8, size = Math.min(view.getUint32(pos + 4, true), data.length - start);
+		if(id === 'fmt ' && size >= 16) {
+			format = view.getUint16(start, true);
+			[channels, sampleRate, bits] = [view.getUint16(start + 2, true), view.getUint32(start + 4, true), view.getUint16(start + 14, true)];
+			if(format === 0xFFFE && size >= 26) format = view.getUint16(start + 24, true);
+		} else if(id === 'data') {
+			const read: ((p: number) => number) | undefined = format === 3 && bits === 32 ? p => view.getFloat32(p, true) : format !== 1 ? undefined : ({
+				8: (p: number) => view.getUint8(p) / 128 - 1, 16: (p: number) => view.getInt16(p, true) / 0x8000, 24: (p: number) => ((view.getUint16(p, true) << 8) | (view.getInt8(p + 2) << 24)) / 0x80000000,
+				32: (p: number) => view.getInt32(p, true) / 0x80000000,
+			} as Record<number, (p: number) => number>)[bits];
+			if(!read || !channels || !sampleRate) return null;
+			const width = bits / 8, frames = Math.floor(size / (width * channels)), audio = new Float32Array(frames * 2);
+			for(let i = 0; i < frames; i++) for(let c = 0; c < 2; c++) audio[i * 2 + c] = read(start + (i * channels + Math.min(c, channels - 1)) * width);
+			return { audio, sampleRate };
+		}
+		pos = start + size + (size & 1);
+	}
+	return null;
+}
 export function loadSong(path: string): SongDocument {
 	const data = readInput(path);
 	try {
@@ -100,8 +125,8 @@ export function parseSpan(value: string | number | undefined, name: string, min:
 	const match = /^\s*(\d+)\s*(?:-\s*(\d+)?\s*)?$/.exec(String(value));
 	if(!match) throw new UsageError(`${name} must be a number or a range like 4-7, not "${value}"`);
 	const first = Number(match[1]), last = match[2] !== undefined ? Number(match[2]) : String(value).includes('-') ? max : first;
-	if(first < min || first > max || last < first) throw new UsageError(`${name} ${value} is outside of ${min}-${max}`);
-	return [first, Math.min(last, max)];
+	if(first < min || first > max || last < first || (match[2] !== undefined && last > max)) throw new UsageError(`${name} ${value} is outside of ${min}-${max}`);
+	return [first, last];
 }
 
 // ---------------------------------------------------------------- Pattern text

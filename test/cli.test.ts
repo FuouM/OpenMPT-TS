@@ -163,3 +163,46 @@ test('keeps accents of old modules', () => {
 	assert.deepEqual([saved.m_songName, saved.Samples[1].name, saved.charset], ['\xC9t\xFCde', '\xC9t\xFCde', 'windows-1252']);
 	assert.equal(doc.snd.m_songName, '\x90t\x81de');
 });
+
+test('finds the position at a time', () => {
+	create('k.it');
+	// 4 ticks of 2.5 / 140 s per row
+	const row = 4 * 2.5 / 140, at = (time: number): number[] => { const { order, row: r } = json(['show', 'k.it', '--time', String(time)]); return [order, r]; };
+	assert.deepEqual([at(0), at(row * 5.5), at(row * 31.9), at(row * 40.2), at(row * 63.5)], [[0, 0], [0, 5], [0, 31], [1, 8], [1, 31]]);
+	assert.match(failure(1, ['show', 'k.it', '--time', '100']), /ends before/);
+	assert.match(failure(1, ['show', 'k.it', '--order', '9']), /last one is 1/);
+});
+
+test('changes parts of a song', () => {
+	create('l.it');
+	json(['edit', 'l.it', 'm.it', '--ops', '-'], JSON.stringify([
+		{ op: 'swapOrders', position: 0, with: 1 }, { op: 'insertOrders', position: 1, orders: [0, 0, '+'] }, { op: 'removeOrders', position: 2 }, { op: 'pattern', copyOf: 0 },
+		{ op: 'amplify', channels: 1, percent: 50 }, { op: 'write', row: 3, cells: ['C-5 02'] },
+	]));
+	assert.deepEqual(json(['info', 'm.it']).sequences[0].orders, [1, 0, '+', 0]);
+	const { rows } = json(['show', 'm.it', '--pattern', '2', '--channels', '1', '--skip-empty']);
+	assert.deepEqual(rows.map((r: any) => r.cells[0]), ['C-5 01 v16 A04', 'C-5 02 ... ...', 'G-5 01 v20 ...']);
+	const edit = (op: unknown): string => failure(1, ['edit', 'l.it', 'n.it', '--ops', '-'], JSON.stringify(op));
+	assert.match(edit({ op: 'transpose', pattern: 0, semitones: 70 }), /out of range/);
+	assert.match(edit({ op: 'clear', pattern: 0, rows: '20-90' }), /0-31/);
+	assert.match(edit({ op: 'plugin', slot: 1, type: 'Echo', parameters: { Feedback: 101 } }), /0\.00 to 100\.00/);
+});
+
+test('samples only loop when it makes sense, and limited values are reported', () => {
+	const { messages } = create('o.it', [
+		{ op: 'sample', wave: 'saw' }, { op: 'sample', wave: 'noise' }, { op: 'sample', expression: 'x / len', length: 100 }, { op: 'sample', expression: '3 * sin(x)', length: 100, loop: true },
+	]);
+	assert.deepEqual(json(['samples', 'o.it']).map((s: any) => !!s.loop), [true, false, false, true]);
+	assert.match(messages[3], /limited/);
+	assert.doesNotMatch(messages[2], /limited/);
+});
+
+test('measures WAV files as they are and reports losses', () => {
+	create('p.it', [...SONG, { op: 'instrument', sample: 1, pitchEnvelope: { points: [[0, 32], [9, 40]] }, newNoteAction: 'off' }, { op: 'plugin', slot: 1, type: 'Echo' }]);
+	json(['render', 'p.it', 'p.wav']);
+	const song = json(['analyze', 'p.it']), wav = json(['analyze', 'p.wav']);
+	for(const key of ['seconds', 'peakDb', 'rmsDb']) assert.equal(wav[key], song[key], key);
+	const messages = (format: string): string => json(['convert', 'p.it', `p.${format}`]).messages.join('\n');
+	assert.match(messages('xm'), /Pitch or filter envelopes.*3\n.*New note actions.*3/s);
+	assert.match(messages('mod'), /plugins are lost.*do not have 64 rows: 0 1/s);
+});

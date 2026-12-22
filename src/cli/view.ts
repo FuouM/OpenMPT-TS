@@ -4,8 +4,9 @@
 
 import { decodeText } from '../charset.ts';
 import * as D from '../defs.ts';
-import { describeEffect, EFFECTS, effectName, effectsOf, isEmptyCell, noteName, sample, VOLUME_COMMANDS, volumeCommandName } from '../editor/index.ts';
-import type { SongDocument } from '../editor/index.ts';
+import { describeEffect, type EffectDescription, EFFECTS, effectName, effectsOf, findEffect, isEmptyCell, noteName, sample, SongDocument, VOLUME_COMMANDS, volumeCommandName } from '../editor/index.ts';
+import { AdjustMode } from '../length.ts';
+import { ModCommand } from '../modcommand.ts';
 import type { ModSample } from '../sample.ts';
 import { effectLetter, hasCommand, hasVolCommand, type ModSpecifications, specificationsOf, volEffectLetter } from '../specifications.ts';
 import { hex } from '../util.ts';
@@ -25,6 +26,8 @@ const text = (doc: SongDocument, s: string): string => clean(decodeText(s, doc.s
 export const specsOf = (doc: SongDocument): ModSpecifications => specificationsOf(doc.snd.GetBestSaveFormat());
 
 export const orderItem = (pat: number): number | string => (pat === D.PATTERNINDEX_SKIP ? '+' : pat === D.PATTERNINDEX_INVALID ? '-' : pat);
+
+const effectCode = (specs: ModSpecifications, e: EffectDescription): string => effectLetter(specs, e.command) + (e.paramMask ? `${hex(e.paramValue >> 4, 1)}x` : 'xx');
 
 const loopOf = (smp: ModSample, sustain: boolean): { start: number; end: number; pingpong: boolean } | undefined => {
 	const [on, pingpong, start, end] = sustain ? [D.CHN_SUSTAINLOOP, D.CHN_PINGPONGSUSTAIN, smp.nSustainStart, smp.nSustainEnd] : [D.CHN_LOOP, D.CHN_PINGPONGLOOP, smp.nLoopStart, smp.nLoopEnd];
@@ -85,25 +88,60 @@ export function listSamples(doc: SongDocument): Result {
 }
 export function listInstruments(doc: SongDocument): Result {
 	const data = doc.snd.Instruments.slice(1, doc.snd.m_nInstruments + 1).map((_, i) => instrumentInfo(doc, i + 1));
-	return { data, text: data.length ? table(['#', 'samples', 'envelopes', 'new notes', 'name'], data.map(i =>
-		[i.index, i.samples.join(' '), [i.volumeEnvelope && 'volume', i.panningEnvelope && 'panning', i.pitchEnvelope && 'pitch'].filter(Boolean).join(' '), i.newNoteAction ?? '', i.name])) : 'The module has no instruments; the numbers in the patterns are those of samples.' };
+	type Info = (typeof data)[number];
+	const envelope = (name: string, env: Info['volumeEnvelope']): string[] => (env ? [`    ${name}: ${env.points.map(p => p.join(':')).join(' ')}${env.loop ? `, loop ${env.loop.join('-')}` : ''}${env.sustain ? `, sustain ${env.sustain.join('-')}` : ''}`] : []);
+	return { data, text: data.length ? data.map(i => [
+		`${i.index}: ${i.name}`, `    samples ${i.samples.join(' ') || 'none'}, global volume ${i.globalVolume ?? '-'}, fade out ${i.fadeOut ?? '-'}, new notes: ${i.newNoteAction ?? '-'}${i.plugin ? `, plugin ${i.plugin}` : ''}`,
+		...envelope('volume (tick:value)', i.volumeEnvelope), ...envelope('panning', i.panningEnvelope), ...envelope(i.pitchEnvelope?.filter ? 'filter' : 'pitch', i.pitchEnvelope),
+	].join('\n')).join('\n') : 'The module has no instruments; the numbers in the patterns are those of samples.' };
 }
 export function listPatterns(doc: SongDocument): Result {
 	const { snd } = doc, data = snd.Patterns.flatMap((p, index) => {
 		if(!p) return [];
 		let notes = 0, cells = 0;
-		p.forEach(m => { if(!isEmptyCell(m)) cells++; if(m.note >= D.NOTE_MIN && m.note <= D.NOTE_MAX) notes++; });
-		return [{ index, name: text(doc, p.name), rows: p.numRows, cells, notes, orders: snd.Order.orders.flatMap((o, i) => (o === index ? [i] : [])) }];
+		const effects = new Map<string, number>(), specs = specsOf(doc);
+		p.forEach(m => { if(!isEmptyCell(m)) cells++;
+			if(m.command) {
+				const effect = findEffect(doc.snd.m_nType, m.command, m.param), code = effect ? effectCode(specs, effect) : `${effectLetter(specs, m.command)}xx`;
+				effects.set(code, (effects.get(code) ?? 0) + 1);
+			}
+		 if(m.note >= D.NOTE_MIN && m.note <= D.NOTE_MAX) notes++; });
+		return [{ index, name: text(doc, p.name), rows: p.numRows, cells, notes, effects: Object.fromEntries([...effects].sort((a, b) => b[1] - a[1])), orders: snd.Order.orders.flatMap((o, i) => (o === index ? [i] : [])) }];
 	});
-	return { data, text: table(['#', 'rows', 'notes', 'cells', 'orders', 'name'], data.map(p => [p.index, p.rows, p.notes, p.cells, p.orders.join(' ') || 'unused', p.name])) };
+	return { data, text: table(['#', 'rows', 'notes', 'cells', 'orders', 'effects', 'name'], data.map(p => [p.index, p.rows, p.notes, p.cells, p.orders.join(' ') || 'unused', Object.entries(p.effects).map(([k, n]) => `${k}:${n}`).join(' '), p.name])) };
 }
 
-export interface ShowOptions { pattern?: number; order?: number; rows?: string; channels?: string; describe?: boolean; skipEmpty?: boolean }
+export interface ShowOptions { pattern?: number; order?: number; rows?: string; channels?: string; describe?: boolean; skipEmpty?: boolean; time?: number }
+
+/** The row that is played at a time in seconds. */
+export function positionAt(doc: SongDocument, seconds: number): { order: number; row: number; time: number } | null {
+	const { snd } = doc, at = (time: number) => snd.GetLength(AdjustMode.None, { mode: 'seconds', seconds: Math.max(0, time), startOrder: 0, startRow: 0 }).at(-1)!;
+	// The search returns the first row that does not start before the time.
+	let found = at(seconds), step = 0.05;
+	for(; found.targetReached && found.duration > seconds; step *= 2) found = at(seconds - step);
+	if(!found.targetReached && step === 0.05) {
+		const { duration } = snd.GetAllSubSongs()[0] ?? { duration: 0 };
+		if(seconds >= duration) return null;
+		for(; !found.targetReached && step < duration * 4 + 1; step *= 2) found = at(seconds - step);
+	}
+	for(let next = at(found.duration + 1e-6); next.targetReached && next.duration <= seconds && next.duration > found.duration; next = at(found.duration + 1e-6)) found = next;
+	return { order: found.restartOrder, row: found.restartRow, time: round(found.duration, 3) };
+}
 
 export function showPattern(doc: SongDocument, options: ShowOptions): Result {
+	if(options.time !== undefined) {
+		const position = positionAt(doc, options.time);
+		if(!position) throw new CommandError(`The song ends before ${options.time} s`);
+		const { order, row, time } = position, numRows = doc.snd.Patterns[doc.snd.Order.orders[order]]?.numRows ?? 1;
+		const { data, text: shown } = showPattern(doc, { ...options, time: undefined, pattern: undefined, order, rows: options.rows ?? `${row}-${Math.min(row + 15, numRows - 1)}` });
+		return { data: { order, row, time, ...(data as object) }, text: `At ${seconds(options.time)}: order ${order}, row ${row} (started at ${seconds(time)})\n${shown}` };
+	}
 	const { snd } = doc, specs = specsOf(doc), index = options.pattern ?? (options.order === undefined ? snd.Order.orders.find(p => snd.Patterns[p]) ?? 0 : snd.Order.orders[options.order]);
 	const pattern = snd.Patterns[index];
-	if(!pattern) throw new CommandError(options.order === undefined ? `Pattern ${index} does not exist` : `Order ${options.order} is not a pattern`);
+	if(!pattern) {
+		const { order: orderPos } = options, { length } = snd.Order;
+		throw new CommandError(orderPos === undefined ? `Pattern ${index} does not exist` : orderPos >= length ? `Order ${orderPos} does not exist; the last one is ${length - 1}` : `Order ${orderPos} is "${orderItem(index)}", not an existing pattern`);
+	}
 	const [firstRow, lastRow] = parseSpan(options.rows, '--rows', 0, pattern.numRows - 1), [firstChn, lastChn] = parseSpan(options.channels, '--channels', 1, pattern.numChannels);
 	const rows: { row: number; cells: string[]; effects?: string[] }[] = [];
 	for(let row = firstRow; row <= lastRow; row++) {
@@ -143,12 +181,25 @@ export function listPlugins(doc: SongDocument | null): Result {
 		+ `${p.channels.length ? `, channels ${p.channels.join(' ')}` : ''}${p.instruments.length ? `, instruments ${p.instruments.join(' ')}` : ''}${Object.entries(p.parameters).map(([k, v]) => `\n    ${k}: ${v}`).join('')}`).join('\n') || 'The module has no plugins' };
 }
 
+const SLIDES = new Set<number>([D.CMD_VOLUMESLIDE, D.CMD_PORTAMENTOUP, D.CMD_PORTAMENTODOWN, D.CMD_GLOBALVOLSLIDE, D.CMD_CHANNELVOLSLIDE, D.CMD_PANNINGSLIDE, D.CMD_TONEPORTAVOL, D.CMD_VIBRATOVOL, D.CMD_TEMPO]);
+
 /** Lists the letters that can be used in the patterns of a format. */
 export function listEffects(format: SongFormat): Result {
 	if(!SONG_FORMATS.includes(format)) throw new CommandError(`Unknown format: ${format}. Choose one of ${SONG_FORMATS.join(', ')}.`);
 	const type = { mod: D.MOD_TYPE_MOD, s3m: D.MOD_TYPE_S3M, xm: D.MOD_TYPE_XM, it: D.MOD_TYPE_IT, mptm: D.MOD_TYPE_MPT }[format], specs = specificationsOf(type);
+	const { snd } = SongDocument.create(format), examples = (e: EffectDescription): string[] => {
+		const found = new Map<string, string>();
+		// Slides have different forms, depending on the parameter.
+		for(const param of e.paramMask ? [e.paramValue | 2] : [0x26, 0x06, 0x60, 0xF6, 0x6F]) {
+			const m = Object.assign(new ModCommand(), { command: e.command, param }), description = describeEffect(snd, m)?.replace(/^[^:]*: /, '');
+			if(findEffect(type, m.command, m.param) === e && description && !description.includes('undefined') && ![...found.values()].includes(description)) found.set(effectLetter(specs, e.command) + hex(param, 2), description);
+			// Other parameters only have other numbers.
+			if(!SLIDES.has(e.command)) break;
+		}
+		return [...found].map(([code, description]) => `${code} = ${description}`);
+	};
 	const effects = effectsOf(type).filter(e => EFFECTS.includes(e) && hasCommand(specs, e.command)).map(e => ({
-		code: effectLetter(specs, e.command) + (e.paramMask ? `${hex(e.paramValue >> 4, 1)}x` : 'xx'), name: effectName(type, e).replace(/^\S+: /, ''),
+		code: effectCode(specs, e), name: effectName(type, e).replace(/^\S+: /, ''), examples: examples(e),
 	}));
 	const volume = VOLUME_COMMANDS.filter(c => c.formats & type && hasVolCommand(specs, c.volcmd)).map(c => ({ code: `${volEffectLetter(specs, c.volcmd)}00`, name: volumeCommandName(type, c).replace(/^\S+: /, '') }));
 	const data = {
@@ -157,6 +208,6 @@ export function listEffects(format: SongFormat): Result {
 	};
 	return { data, text: [
 		`${format}: notes ${data.notes}, ${specs.channelsMin}-${specs.channelsMax} channels, ${specs.patternRowsMin}-${specs.patternRowsMax} rows, ${specs.samplesMax} samples, ${specs.instrumentsMax} instruments`,
-		'', 'Volume column (decimal):', ...(volume.length ? volume.map(v => `  ${v.code}  ${v.name}`) : ['  not available']), '', 'Effect column (hexadecimal):', ...effects.map(e => `  ${e.code}  ${e.name}`),
+		'', 'Volume column (decimal):', ...(volume.length ? volume.map(v => `  ${v.code}  ${v.name}`) : ['  not available']), '', 'Effect column (hexadecimal):', ...effects.map(e => `  ${e.code}  ${e.name}${e.examples.length ? ` (${e.examples.join('; ')})` : ''}`),
 	].join('\n') };
 }
