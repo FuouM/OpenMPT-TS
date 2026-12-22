@@ -428,6 +428,6 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 
 	snd.formatName = `ProTracker MOD (${magic.replace(/[\0-\x1F]/g, ' ')})`;
 	snd.trackerName = info.tracker + (anyADPCM ? ' (ADPCM packed)' : '');
-	snd.charset = 'latin1';
+	snd.charset = 'amiga_no_c1';
 	return snd;
 }

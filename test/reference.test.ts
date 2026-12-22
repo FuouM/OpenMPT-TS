@@ -1,4 +1,4 @@
-// Compares the output bit by bit with that of the original engine (libopenmpt 0.8.10).
+// Compares the output bit by bit with that of the original engine (libopenmpt 0.8.11).
 // The hashes in reference.json were created with tools/render-reference.cpp.
 
 import assert from 'node:assert/strict';

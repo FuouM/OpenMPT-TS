@@ -13,7 +13,7 @@ import type { ModSample } from './sample.ts';
 import type { ModSequence } from './sequence.ts';
 import { SoundFileBase } from './soundfile.ts';
 import * as T from './tables.ts';
-import { clamp, idiv, muldiv, muldivr, roundHalfAway, saturateRoundInt32, toInt8 } from './util.ts';
+import { clamp, idiv, muldiv, muldivr, roundHalfAway, saturateRoundInt32, toInt16, toInt8 } from './util.ts';
 
 const Pan4bit = 4;
 const Pan6bit = 6;
@@ -315,6 +315,8 @@ export abstract class EffectsEngine extends SoundFileBase {
 		chn.nPanbrelloOffset = 0;
 		if(this.behaviour(D.kITPanningReset))
 			this.ApplyInstrumentPanning(chn, pIns, pSmp);
+		if(this.behaviour(D.kITUpdateSampleGlobalVol))
+			chn.UpdateInstrumentVolume(pSmp, pIns);
 		if(this.behaviour(D.kITPitchPanSeparation) && pIns && pIns.nPPS) {
 			if(!chn.nRestorePanOnNewNote)
 				chn.nRestorePanOnNewNote = ((chn.nPan + 1) & 0xFFFF);
@@ -2151,7 +2153,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 	}
 
 	SetSpeed(param: number): void {
-		if(param > 0) this.m_PlayState.m_nMusicSpeed = param;
+		if(param > 0) this.m_PlayState.m_nMusicSpeed = Math.min(param, D.MAX_TICKS_PER_ROW);
 	}
 
 	PatternLoop(state: PlayState, nChn: number, param: number): void {
@@ -2487,6 +2489,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 		} else {
 			period -= amount;
 		}
+		if(this.behaviour(D.kFT2Periods) && toInt16(period) > 31999 && amount < 0) period = 31999;
 		if(period < 1) {
 			period = 1;
 			if(this.m_nType === D.MOD_TYPE_S3M && !isTonePorta) {

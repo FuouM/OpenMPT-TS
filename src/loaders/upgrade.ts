@@ -107,6 +107,7 @@ const IT_BEHAVIOURS: BehaviourVersions = [
 	[D.kITVolColNoSlidePropagation, 0x01320203],
 	[D.kITStoppedFilterEnvAtStart, 0x01320304],
 	[D.kITCompatGxxCarryPortaWithIns, 0x01321002],
+	[D.kITUpdateSampleGlobalVol, 0x01321203],
 ];
 const XM_BEHAVIOURS: BehaviourVersions = [
 	[D.kFT2NoteOffFlags, 0x01270027],

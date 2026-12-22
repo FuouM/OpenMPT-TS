@@ -12,7 +12,8 @@ import { isNote, Pattern } from './modcommand.ts';
 import { RowVisitor } from './rowvisitor.ts';
 import { ModSample } from './sample.ts';
 import { ModSequence } from './sequence.ts';
-import { type Charset, clamp, muldiv } from './util.ts';
+import type { Charset } from './charset.ts';
+import { clamp, muldiv } from './util.ts';
 
 /** Tick count that makes the player advance to the next row (upstream: TICKS_ROW_FINISHED). */
 const TICKS_ROW_FINISHED = 0xFFFFFFFE;

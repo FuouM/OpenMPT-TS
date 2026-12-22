@@ -1,6 +1,6 @@
 # OpenMPT-TS
 
-A TypeScript port of the playback engine of [OpenMPT](https://openmpt.org/) / libopenmpt (version 0.8.10).
+A TypeScript port of the playback engine of [OpenMPT](https://openmpt.org/) / libopenmpt (version 0.8.11).
 It loads tracker modules and renders them to PCM, without native code or runtime dependencies.
 
 Supported formats: **MOD**, **S3M**, **XM** and **IT**.

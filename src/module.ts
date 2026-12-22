@@ -3,6 +3,7 @@
 // BSD-3-Clause, see LICENSE.
 
 import { defaultChannelSettings } from './channel.ts';
+import { decodeText } from './charset.ts';
 import * as D from './defs.ts';
 import { loadIT } from './loaders/it.ts';
 import { loadMOD } from './loaders/mod.ts';
@@ -11,7 +12,7 @@ import { loadXM } from './loaders/xm.ts';
 import type { ModuleFactory } from './loaders/types.ts';
 import { upgradeModule } from './loaders/upgrade.ts';
 import { Player } from './player.ts';
-import { decodeText } from './util.ts';
+
 
 /** Songs that do not end by themselves within this time are cut off when measuring their duration. */
 const MAX_DURATION_SECONDS = 24 * 60 * 60;

@@ -3,7 +3,7 @@
 // BSD-3-Clause, see LICENSE.
 // TypeScript port of the playback related parts of soundlib/ModSequence.cpp.
 
-import { ORDERINDEX_INVALID, PATTERNINDEX_INVALID, PATTERNINDEX_SKIP, TEMPO_FRACT } from './defs.ts';
+import { MAX_TICKS_PER_ROW, ORDERINDEX_INVALID, PATTERNINDEX_INVALID, PATTERNINDEX_SKIP, TEMPO_FRACT } from './defs.ts';
 
 export class ModSequence {
 	readonly orders: number[] = [];
@@ -16,7 +16,7 @@ export class ModSequence {
 	at(ord: number): number { return ord < this.orders.length ? this.orders[ord] : PATTERNINDEX_INVALID; }
 
 	setDefaultTempoInt(bpm: number): void { this.defaultTempo = (bpm || 125) * TEMPO_FRACT; }
-	setDefaultSpeed(speed: number): void { this.defaultSpeed = speed || 6; }
+	setDefaultSpeed(speed: number): void { this.defaultSpeed = Math.min(speed, MAX_TICKS_PER_ROW) || 6; }
 
 	/** Reads one byte per order, translating the format's stop and skip markers. */
 	assignBytes(bytes: Uint8Array, stopIndex = ORDERINDEX_INVALID, skipIndex = ORDERINDEX_INVALID): void {

@@ -16,7 +16,7 @@ import type { ModuleFactory } from './types.ts';
 import { majorMinor, openMPTVersion } from './versions.ts';
 
 /** What is known about the program that wrote the file. */
-type MadeWith = 'oldModPlug' | 'newModPlug' | 'bidiFlag' | 'openMPT' | 'confirmed' | 'ft2Generic' | 'ft2Clone' | 'playerPRO' | 'digiTrakker' | 'emptyOrders';
+type MadeWith = 'oldModPlug' | 'newModPlug' | 'bidiFlag' | 'openMPT' | 'confirmed' | 'ft2Generic' | 'ft2Clone' | 'playerPRO' | 'digiTrakker' | 'unmo3' | 'it2xm' | 'emptyOrders';
 
 const VOLUME_EFFECTS = [
 	D.VOLCMD_VOLSLIDEDOWN, D.VOLCMD_VOLSLIDEUP, D.VOLCMD_FINEVOLDOWN, D.VOLCMD_FINEVOLUP,
@@ -24,7 +24,8 @@ const VOLUME_EFFECTS = [
 	D.VOLCMD_PANSLIDERIGHT, D.VOLCMD_TONEPORTAMENTO,
 ];
 
-function readPatterns(file: FileReader, snd: SoundFile, numPatterns: number, version: number, isNitroTracker: boolean): void {
+function readPatterns(file: FileReader, snd: SoundFile, numPatterns: number, version: number, isNitroTracker: boolean): Set<MadeWith> {
+	let tracker = new Set<MadeWith>();
 	const m = new ModCommand();
 	for(let pat = 0; pat < numPatterns; pat++) {
 		const start = file.position;
@@ -41,11 +42,14 @@ function readPatterns(file: FileReader, snd: SoundFile, numPatterns: number, ver
 		const pattern = snd.insertPattern(pat, numRows);
 		if(packedSize === 0) continue;
 		pattern.forEach(cell => {
-			if(!file.canRead(1)) return;
+			if(!chunk.canRead(1)) return;
 			m.clear();
 			let info = chunk.u8();
 			if(info & 0x80) {
 				if(info & 0x01) m.note = chunk.u8();
+				// Old UNMO3 and Phoenix/Hornet's IT2XM use the pack byte even when all fields of a pattern cell are in use, effectively wasting a byte.
+				// IT2XM also writes the parameter bytes for effects even if it's 0 (see below).
+				if(info === 0x9F && !tracker.size) tracker = new Set(['unmo3', 'it2xm']);
 			} else {
 				m.note = info;
 				info = 0xFF;
@@ -57,7 +61,13 @@ function readPatterns(file: FileReader, snd: SoundFile, numPatterns: number, ver
 			if(m.note === 97) m.note = D.NOTE_KEYOFF;
 			else if(m.note > 0 && m.note < 97) m.note += 12;
 			else m.note = D.NOTE_NONE;
-			if(command | param) convertModCommand(m, command, param);
+			if(command | param) {
+				if(!param && info !== 0xFF) {
+					if(info & 0x10) tracker = new Set(['it2xm']);
+					else tracker.delete('it2xm');
+				}
+				convertModCommand(m, command, param);
+			}
 			if(m.instr === 0xFF || (isNitroTracker && !m.isNote())) m.instr = 0;
 			if(vol >= 0x10 && vol <= 0x50) {
 				m.setVolume(D.VOLCMD_VOLUME, vol - 0x10);
@@ -68,6 +78,7 @@ function readPatterns(file: FileReader, snd: SoundFile, numPatterns: number, ver
 			cell.assign(m);
 		});
 	}
+	return tracker;
 }
 
 function convertEnvelope(env: InstrumentEnvelope, points: number[], numPoints: number, flags: number, sustain: number, loopStart: number, loopEnd: number): void {
@@ -175,7 +186,10 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	}
 	file.seek(size + 60);
 	const isNitroTracker = trackerName.startsWith('NitroTracker\0');
-	if(version >= 0x0104) readPatterns(file, snd, numPatterns, version, isNitroTracker);
+	if(version >= 0x0104) {
+		const patternTracker = readPatterns(file, snd, numPatterns, version, isNitroTracker);
+		if(patternTracker.size && madeWith('newModPlug')) made = patternTracker.add('confirmed');
+	}
 
 	let sampleFormats: SampleFormat[] = [];
 	let sampleReserved = 0, lastInstrType = -1, lastSampleReserved = -1, lastSampleHeaderSize = -1;
@@ -202,8 +216,8 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 				snd.m_dwLastSavedWithVersion = 0x010000A5;
 				tracker = 'ModPlug Tracker 1.0 alpha';
 			} else if(insSize === 263) {
-				// ModPlug Tracker Beta (Beta 1 still behaves like Alpha, but Beta 3.3 does it this way)
-				snd.m_dwLastSavedWithVersion = 0x010000B3;
+				// ModPlug Tracker Beta (Beta 1 still behaves like Alpha, but Beta 2 does it this way)
+				snd.m_dwLastSavedWithVersion = 0x010000B2;
 				tracker = 'ModPlug Tracker 1.0 beta';
 			} else {
 				// WTF?
@@ -357,7 +371,9 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	}
 
 	if(madeWith('confirmed')) {
-		if(madeWith('bidiFlag')) {
+		if(madeWith('unmo3', 'it2xm')) {
+			tracker = !madeWith('it2xm') ? 'UNMO3' : madeWith('unmo3') ? 'UNMO3 / IT2XM' : 'IT2XM';
+		} else if(madeWith('bidiFlag')) {
 			snd.m_dwLastSavedWithVersion = 0x01110000;
 			tracker = 'ModPlug Tracker 1.0 - 1.11';
 		} else if(madeWith('newModPlug')) {

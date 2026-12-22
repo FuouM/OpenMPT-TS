@@ -68,6 +68,7 @@ const IT_BEHAVIOUR: readonly number[] = [
 	D.kITVolColNoSlidePropagation,
 	D.kITStoppedFilterEnvAtStart,
 	D.kITCompatGxxCarryPortaWithIns,
+	D.kITUpdateSampleGlobalVol,
 ];
 
 const XM_BEHAVIOUR: readonly number[] = [

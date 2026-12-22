@@ -405,7 +405,10 @@ export const kITNoteCutWithPorta = 134;
 export const kITVolColNoSlidePropagation = 135;
 export const kITStoppedFilterEnvAtStart = 136;
 export const kITCompatGxxCarryPortaWithIns = 137;
-export const kMaxPlayBehaviours = 138;
+export const kITUpdateSampleGlobalVol = 138;
+export const kMaxPlayBehaviours = 139;
+
+export const MAX_TICKS_PER_ROW = 65536;
 
 
 // Constants

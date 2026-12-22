@@ -8,7 +8,7 @@
 		"type": "it",
 		"tracker": "Impulse Tracker 1.07",
 		"frames": 384000,
-		"sha256": "693760df975ffb0f2ac2aaab71245978a5c6bb1beb8da6fdbffdd0364be94f4a"
+		"sha256": "581cb641fbb0c3f5dcc188b2250136d46c8a6c4c35e5f9fb4f765fa32aed1ad7"
 	},
 	{
 		"file": "old2.it",
@@ -19,7 +19,7 @@
 		"type": "it",
 		"tracker": "Impulse Tracker 1.07",
 		"frames": 352800,
-		"sha256": "643df78cffdc6b139b4818d85520e2b87112310572ab96bb0495cc4f88568053"
+		"sha256": "f9d7b100457d653b22897f31aec81d5a43db1383b203c42eed6dc8e7c7f54270"
 	},
 	{
 		"file": "old2.it",
@@ -30,7 +30,7 @@
 		"type": "it",
 		"tracker": "Impulse Tracker 1.07",
 		"frames": 153845,
-		"sha256": "9a84abbf8ffd0b640dd2c5f3d495973cff6548953228904f2c1eaca9e1520520"
+		"sha256": "3b34ae15ddbb6c7dad1642630a22f4d528ddf48bd3c15264962514aaaa6ffbf1"
 	},
 	{
 		"file": "random1.it",
@@ -41,7 +41,7 @@
 		"type": "it",
 		"tracker": "Impulse Tracker 2.14p4-5",
 		"frames": 384000,
-		"sha256": "a733da286adc97ea71967117ad980f2baa92c2e9dd0d79907329459280907a09"
+		"sha256": "15564fb599160e07571039262117230009bb6de8dac8ff418f82ffa40af3d990"
 	},
 	{
 		"file": "random1.it",
@@ -52,7 +52,7 @@
 		"type": "it",
 		"tracker": "Impulse Tracker 2.14p4-5",
 		"frames": 384000,
-		"sha256": "f7dbba8d0e4790ce8457311bb9fb56fd5846c18b44c8e8d4161dac3c473d64c3"
+		"sha256": "c4a588dd6dfd8f7790e3d985fd072eaf79a435e7e8cfc574005b77a4fe7c531b"
 	},
 	{
 		"file": "random1.mod",
@@ -105,9 +105,9 @@
 		"separation": 100,
 		"repeat": 0,
 		"type": "xm",
-		"tracker": "ModPlug Tracker 1.0 - 1.16",
+		"tracker": "UNMO3",
 		"frames": 384000,
-		"sha256": "6df485ab4c230bd3c03175870cff039870f87d11c9e535a7ebaf3ffba0315c05"
+		"sha256": "fe073e51e4cada42f21ba00207753d41e9847c0415672351b2d62591b19fe571"
 	},
 	{
 		"file": "random2.it",
@@ -182,9 +182,9 @@
 		"separation": 0,
 		"repeat": 0,
 		"type": "xm",
-		"tracker": "ModPlug Tracker 1.0 - 1.16",
+		"tracker": "UNMO3",
 		"frames": 346080,
-		"sha256": "ee4634f1dcea249abbecec46d28a5b15de5d8f1435b22b8047b8e8bad5b17555"
+		"sha256": "b55bbf3457994be79d2309d749057ad585fb7e5265f30f8b35cf6e60067b3502"
 	},
 	{
 		"file": "random2.xm",
@@ -193,9 +193,9 @@
 		"separation": 100,
 		"repeat": 0,
 		"type": "xm",
-		"tracker": "ModPlug Tracker 1.0 - 1.16",
+		"tracker": "UNMO3",
 		"frames": 173040,
-		"sha256": "d233a25f7df2e0573bf7921d7971655b61415ca72bf3286efe877dd294366b31"
+		"sha256": "4b314c893e192dae1014e574fbac119b2d99eb67f3210ba2d7e3924d5fdd23d7"
 	},
 	{
 		"file": "random3.it",
@@ -336,9 +336,9 @@
 		"separation": 50,
 		"repeat": 0,
 		"type": "xm",
-		"tracker": "ModPlug Tracker 1.0 - 1.16",
+		"tracker": "UNMO3",
 		"frames": 384000,
-		"sha256": "b8b6fc2929ba7f3e4a28048a6fe1c87066e741bf381c3c24e74ec6c55a51063c"
+		"sha256": "bf06a6077b38478dfe2db59c5bb1bd0dc9632e6c04dff5f68ad269e9879cb62d"
 	},
 	{
 		"file": "random4.xm",
@@ -347,9 +347,9 @@
 		"separation": 100,
 		"repeat": 0,
 		"type": "xm",
-		"tracker": "ModPlug Tracker 1.0 - 1.16",
+		"tracker": "UNMO3",
 		"frames": 384000,
-		"sha256": "a67d05186d25f6c6e6187320a799021988c659e105747029e920660136611013"
+		"sha256": "a5d165df4c98a15f090327291dfe2bc02f6acf0e23facc98234264e424697999"
 	},
 	{
 		"file": "random5.it",

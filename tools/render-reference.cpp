@@ -1,7 +1,7 @@
 // Renders a module with the original libopenmpt as raw interleaved stereo float32, for comparison with this port.
 //
-// Build against a libopenmpt 0.8.10 source tree configured with --disable-shared:
-//   g++ -O1 -I<libopenmpt> tools/render-reference.cpp <libopenmpt>/.libs/libopenmpt.a -o render-reference
+// Build against a libopenmpt 0.8.11 source tree built with "make STATIC_LIB=1 SHARED_LIB=0":
+//   g++ -O1 -I<libopenmpt> tools/render-reference.cpp <libopenmpt>/bin/libopenmpt.a -o render-reference
 // Usage: render-reference <module> <output> <rate> <filter length> <seconds> <separation %> <repeat count>
 
 #include <libopenmpt/libopenmpt.hpp>

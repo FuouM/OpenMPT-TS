@@ -40,27 +40,8 @@ export function muldivr(a: number, b: number, c: number): number {
 	return Number((BigInt(a) * BigInt(b) + BigInt(half)) / BigInt(c));
 }
 
-// CP437, code points 0x80..0xFF
-const CP437 = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00A0';
-const CP1252 = new Map<number, string>(
-	[...'€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008DŽ\u008F\u0090‘’“”•–—˜™š›œ\u009DžŸ'].map((c, i) => [0x80 + i, c]),
-);
 /** Upper-case hexadecimal number, padded with zeros. */
 export const hex = (v: number, digits: number): string => v.toString(16).toUpperCase().padStart(digits, '0');
-
-export type Charset = 'cp437' | 'windows-1252' | 'latin1';
-
-/** Module strings are kept as byte strings (one char per byte) until displayed. */
-export function decodeText(bytes: string, charset: Charset): string {
-	let out = '';
-	for(let i = 0; i < bytes.length; i++) {
-		const c = bytes.charCodeAt(i);
-		if(c < 0x80 || charset === 'latin1') out += bytes[i];
-		else if(charset === 'cp437') out += CP437[c - 0x80];
-		else out += CP1252.get(c) ?? bytes[i];
-	}
-	return out;
-}
 
 /** Fixed-size string where the unused part is filled with spaces or nulls. */
 export const spacePadded = (s: string): string => s.replace(/\0/g, ' ').replace(/ +$/, '');

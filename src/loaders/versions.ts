@@ -14,7 +14,7 @@ export function schismDate(year: number, month: number, day: number): number {
 export const SCHISM_EPOCH = schismDate(2009, 10, 31);
 
 /** Version number followed by a hexadecimal minor version, e.g. 0x214 => 2.14 */
-export const majorMinor = (cwtv: number): string => `${(cwtv & 0xF00) >> 8}.${hex(cwtv & 0xFF, 2)}`;
+export const majorMinor = (cwtv: number): string => `${(cwtv & 0xF00) >> 8}.${hex(cwtv & 0xFF, 2).toLowerCase()}`;
 
 export function impulseTrackerVersion(cwtv: number, cmwt: number): string {
 	cwtv &= 0xFFF;
@@ -25,7 +25,7 @@ export function impulseTrackerVersion(cwtv: number, cmwt: number): string {
 
 export function schismTrackerVersion(cwtv: number, reserved: number): string {
 	cwtv &= 0xFFF;
-	if(cwtv <= 0x050) return `Schism Tracker 0.${hex(cwtv, 2)}`;
+	if(cwtv <= 0x050) return `Schism Tracker 0.${hex(cwtv, 2).toLowerCase()}`;
 	const date = SCHISM_EPOCH + (cwtv < 0xFFF ? cwtv - 0x050 : reserved);
 	// Day 0 is March 1st of year 0
 	const d = new Date(Date.UTC(2009, 9, 31) + (date - SCHISM_EPOCH) * 86400000);
