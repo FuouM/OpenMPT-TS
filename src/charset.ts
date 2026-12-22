@@ -25,9 +25,30 @@ const LOW: Readonly<Partial<Record<Charset, Readonly<Record<number, string>>>>> 
 	amiga_no_c1: { 127: '▒' },
 };
 
+/** Everything after an incomplete sequence is considered invalid. */
+function decodeUTF8(bytes: string): string {
+	let out = '', left = 0, code = 0;
+	for(let i = 0; i < bytes.length; i++) {
+		const c = bytes.charCodeAt(i);
+		if(left === 0) {
+			left = c < 0xC0 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : c < 0xF8 ? 3 : 0;
+			code = c & (0x3F >> left);
+			if(!left) out += c < 0x80 ? bytes[i] : '\uFFFD';
+			continue;
+		}
+		if((c & 0xC0) !== 0x80) {
+			out += '\uFFFD';
+			left = Infinity;
+		}
+		code = (code << 6) | (c & 0x3F);
+		if(--left === 0) out += code > 0x10FFFF || (code >= 0xD800 && code < 0xE000) ? '\uFFFD' : String.fromCodePoint(code);
+	}
+	return left ? out + '\uFFFD' : out;
+}
+
 /** Module strings are kept as byte strings (one char per byte) until displayed. */
 export function decodeText(bytes: string, charset: Charset): string {
-	if(charset === 'utf-8') return new TextDecoder('utf-8', { ignoreBOM: true }).decode(Uint8Array.from(bytes, c => c.charCodeAt(0)));
+	if(charset === 'utf-8') return decodeUTF8(bytes);
 	const table = TABLES[charset], low = LOW[charset];
 	let out = '';
 	for(let i = 0; i < bytes.length; i++) {

@@ -62,6 +62,97 @@ export class ModCommand {
 	isNormalVolumeSlide(): boolean {
 		return this.command === D.CMD_VOLUMESLIDE || this.command === D.CMD_VIBRATOVOL || this.command === D.CMD_TONEPORTAVOL;
 	}
+	/** Converts an extended MOD effect (Exx) to its S3M / IT equivalent. */
+	extendedMODtoS3MEffect(): void {
+		if(this.command !== D.CMD_MODCMDEX) return;
+		const p = this.param, lo = p & 0x0F;
+		this.command = D.CMD_S3MCMDEX;
+		switch(p & 0xF0) {
+		case 0x00: this.command = D.CMD_NONE; break; // No filter control
+		case 0x10: this.setEffect(D.CMD_PORTAMENTOUP, p | 0xF0); break;
+		case 0x20: this.setEffect(D.CMD_PORTAMENTODOWN, p | 0xF0); break;
+		case 0x30: this.param = lo | 0x10; break;
+		case 0x40: this.param = (p & 0x03) | 0x30; break;
+		case 0x50: this.param = (p ^ 0x58) | 0x20; break;
+		case 0x60: this.param = lo | 0xB0; break;
+		case 0x70: this.param = (p & 0x03) | 0x40; break;
+		case 0x90: this.setEffect(D.CMD_RETRIG, lo); break;
+		case 0xA0:
+			if(lo) this.setEffect(D.CMD_VOLUMESLIDE, (lo << 4) | 0x0F);
+			else this.command = D.CMD_NONE;
+			break;
+		case 0xB0:
+			if(lo) this.setEffect(D.CMD_VOLUMESLIDE, 0xF0 | Math.min(lo, 0x0E));
+			else this.command = D.CMD_NONE;
+			break;
+		case 0xC0: // This does different things in IT and ST3
+			if(lo) break;
+			this.command = D.CMD_NONE;
+			this.note = D.NOTE_NOTECUT;
+			break;
+		case 0xD0:
+			if(!lo) this.command = D.CMD_NONE;
+			break;
+		}
+	}
+	/** Converts a command with XM semantics to IT semantics (ModCommand::Convert). */
+	convertXMtoIT(): void {
+		const p = this.param, lo = p & 0x0F, hi = p & 0xF0;
+		switch(this.command) {
+		case D.CMD_ARPEGGIO:
+			if(!p) this.command = D.CMD_NONE; // 000 does nothing in MOD/XM
+			break;
+		case D.CMD_MODCMDEX:
+			this.extendedMODtoS3MEffect();
+			break;
+		case D.CMD_VOLUME:
+			// Effect column volume command overrides the volume column in XM.
+			if(this.volcmd === D.VOLCMD_NONE || this.volcmd === D.VOLCMD_VOLUME) {
+				this.setEffect(D.CMD_NONE, 0);
+				this.setVolume(D.VOLCMD_VOLUME, Math.min(p, 64));
+			} else if(this.volcmd === D.VOLCMD_PANNING) {
+				this.setEffect(D.CMD_S3MCMDEX, 0x80 | (this.vol >> 2)); // XM volcol panning is actually 4-Bit, so we can use 4-Bit panning here.
+				this.setVolume(D.VOLCMD_VOLUME, Math.min(p, 64));
+			}
+			break;
+		case D.CMD_PORTAMENTOUP:
+		case D.CMD_PORTAMENTODOWN:
+			this.param = Math.min(p, 0xDF);
+			break;
+		case D.CMD_XFINEPORTAUPDOWN:
+			if(hi === 0x10) this.setEffect(D.CMD_PORTAMENTOUP, lo | 0xE0);
+			else if(hi === 0x20) this.setEffect(D.CMD_PORTAMENTODOWN, lo | 0xE0);
+			else if(hi === 0x50 || hi === 0x60 || hi === 0x70 || hi === 0x90 || hi === 0xA0) this.command = D.CMD_S3MCMDEX;
+			else this.command = D.CMD_NONE;
+			break;
+		case D.CMD_KEYOFF:
+			this.command = D.CMD_NONE;
+			if(this.note !== D.NOTE_NONE) break;
+			this.note = D.NOTE_KEYOFF;
+			if(p === 0) this.instr = 0;
+			this.setEffect(D.CMD_S3MCMDEX, 0xD0 | Math.min(p, 0x0F));
+			break;
+		case D.CMD_PANNINGSLIDE:
+			// Swap L/R, convert to fine slide
+			this.param = hi ? 0xF0 | Math.min(0x0E, p >> 4) : 0x0F | (Math.min(0x0E, lo) << 4);
+			break;
+		case D.CMD_OFFSET:
+			// Offset effect memory is only updated when the command is placed next to a note.
+			if(!isNote(this.note)) this.command = D.CMD_NONE;
+			break;
+		case D.CMD_DUMMY:
+		case D.CMD_SETENVPOSITION:
+			this.command = D.CMD_NONE;
+			break;
+		case D.CMD_VIBRATO:
+			this.param = hi | Math.min(lo * 2, 0x0F); // With linear slides, strength is roughly halved.
+			break;
+		case D.CMD_GLOBALVOLUME:
+			this.param = Math.min(p, 0x40) * 2;
+			break;
+		}
+		if(this.note > 120 && this.note < D.NOTE_MIN_SPECIAL) this.note = D.NOTE_NONE; // Out of range
+	}
 	setEffect(command: number, param: number): void {
 		this.command = command;
 		this.param = param;
@@ -90,6 +181,8 @@ export class Pattern {
 		this.numChannels = numChannels;
 		this.data = new Uint8Array(numRows * numChannels * CELL_SIZE);
 	}
+	/** All cells in row-major order: note, instrument, volume command, effect command, volume and effect parameter. */
+	get cells(): Uint8Array { return this.data; }
 	/** Reads a cell into `out` (or a new command). */
 	get(row: number, channel: number, out = new ModCommand()): ModCommand {
 		const o = (row * this.numChannels + channel) * CELL_SIZE;

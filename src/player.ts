@@ -5,11 +5,12 @@
 
 import { type ModChannel, PlayState } from './channel.ts';
 import * as D from './defs.ts';
-import { EffectsEngine, XM2MODFineTune } from './effects.ts';
+import { EffectsEngine, MIDI_NOTE_ARPEGGIO, XM2MODFineTune } from './effects.ts';
 import { isNote, type ModCommand } from './modcommand.ts';
 import { applyStereoSeparation, fillOffset, mixChannel } from './mixer.ts';
 import type { OPL } from './opl.ts';
 import { AmigaFilter } from './paula.ts';
+import { processPlugins } from './plugins/chain.ts';
 import { RowVisitor } from './rowvisitor.ts';
 import * as T from './tables.ts';
 import { clamp, idiv, muldiv, muldivr, saturateRoundUint32, toInt8 } from './util.ts';
@@ -39,6 +40,10 @@ export class Player extends EffectsEngine {
 	/** Pitch modulation of the current channel if its instrument uses a custom tuning. */
 	private vibratoFactor = 1;
 	private arpeggioSteps = 0;
+	/** Set by the mixer */
+	channelMixed = false;
+	/** Whether any channel was audible in the current render call (upstream: m_nMixStat) */
+	private anyChannelMixed = false;
 	private readonly mixBuffer = new Int32Array(D.MIXBUFFERSIZE * 2);
 
 	private firstTick(): boolean { return (this.m_PlayState.m_flags & D.SONG_FIRSTTICK) !== 0; }
@@ -52,6 +57,7 @@ export class Player extends EffectsEngine {
 	render(out: Float32Array, count: number): number {
 		const state = this.m_PlayState;
 		let rendered = 0;
+		this.anyChannelMixed = false;
 		while(rendered < count) {
 			if(!this.prepareTick()) break;
 			const chunk = Math.min(D.MIXBUFFERSIZE, state.m_nBufferCount, count - rendered);
@@ -73,6 +79,8 @@ export class Player extends EffectsEngine {
 		this.m_nMixChannels = 0;
 		this.m_dryLOfsVol = this.m_dryROfsVol = 0;
 		this.m_opl?.Reset();
+		// Pattern effects may have changed the parameters
+		this.createPlugins();
 		this.ResetPlayPos();
 	}
 
@@ -82,6 +90,7 @@ export class Player extends EffectsEngine {
 	 */
 	skipTo(targetFrame: number): number {
 		const state = this.m_PlayState;
+		this.anyChannelMixed = false;
 		const settleFrame = targetFrame - this.m_nMixingFreq / 4;
 		while(this.prepareTick() && state.m_lTotalSampleCount + state.m_nBufferCount <= targetFrame) {
 			const doMix = state.m_lTotalSampleCount + state.m_nBufferCount > settleFrame;
@@ -117,13 +126,39 @@ export class Player extends EffectsEngine {
 		[this.m_dryROfsVol, this.m_dryLOfsVol] = fillOffset(this.mixBuffer, count, this.m_dryROfsVol, this.m_dryLOfsVol);
 		const state = this.m_PlayState;
 		for(let i = 0; i < this.m_nMixChannels; i++) {
-			const ofs = mixChannel(this, state.Chn[state.ChnMix[i]], this.mixBuffer, count, doMix);
-			if(ofs) {
+			const nChn = state.ChnMix[i], chn = state.Chn[nChn];
+			const plugin = doMix ? this.getMixPlugin(chn, nChn) : null;
+			let buffer = this.mixBuffer;
+			if(plugin && (chn.pCurrentSample || chn.nLOfs || chn.nROfs)) {
+				// Render into plugin buffer instead of global buffer
+				buffer = plugin.mixBuffer;
+				if(!plugin.mixReady) {
+					[plugin.volDecayR, plugin.volDecayL] = fillOffset(buffer, count, plugin.volDecayR, plugin.volDecayL);
+					plugin.mixReady = true;
+				}
+			}
+			const ofs = mixChannel(this, chn, buffer, count, doMix);
+			if(this.channelMixed) {
+				this.anyChannelMixed = true;
+				plugin?.resetSilence();
+			}
+			if(ofs && plugin) {
+				plugin.volDecayR = (plugin.volDecayR + ofs[0]) | 0;
+				plugin.volDecayL = (plugin.volDecayL + ofs[1]) | 0;
+			} else if(ofs) {
 				this.m_dryROfsVol = (this.m_dryROfsVol + ofs[0]) | 0;
 				this.m_dryLOfsVol = (this.m_dryLOfsVol + ofs[1]) | 0;
 			}
 		}
 		this.m_opl?.Mix(this.mixBuffer, count, idiv(65536 * this.m_nVSTiVolume, 48));
+		if(this.m_plugins.length && doMix) {
+			const { floatToInt } = this.m_PlayConfig;
+			processPlugins(this.m_plugins, this.mixBuffer, count, {
+				slots: this.m_MixPlugins, hasInput: this.anyChannelMixed, positionChanged: (state.m_flags & D.SONG_POSITIONCHANGED) !== 0,
+				mixingFreq: this.m_nMixingFreq, intToFloat: 1 / floatToInt, floatToInt,
+			});
+			state.m_flags &= ~D.SONG_POSITIONCHANGED;
+		}
 	}
 
 	private FadeSong(msec: number): boolean {
@@ -190,13 +225,14 @@ export class Player extends EffectsEngine {
 	withFreshState<R>(callback: () => R): R {
 		const saved = {
 			state: this.m_PlayState, visited: this.m_visitedRows, repeat: this.m_nRepeatCount, mixChannels: this.m_nMixChannels,
-			dryL: this.m_dryLOfsVol, dryR: this.m_dryROfsVol, dryRun: this.m_dryRun, opl: this.m_opl,
+			dryL: this.m_dryLOfsVol, dryR: this.m_dryROfsVol, dryRun: this.m_dryRun, opl: this.m_opl, plugins: this.m_plugins,
 		};
 		this.m_PlayState = new PlayState();
 		this.m_visitedRows = new RowVisitor(this);
 		this.m_nRepeatCount = 0;
 		this.m_dryRun = true;
 		this.m_opl = null;
+		this.m_plugins = [];
 		try {
 			this.ResetPlayPos();
 			return callback();
@@ -209,6 +245,7 @@ export class Player extends EffectsEngine {
 			this.m_dryROfsVol = saved.dryR;
 			this.m_dryRun = saved.dryRun;
 			this.m_opl = saved.opl;
+			this.m_plugins = saved.plugins;
 		}
 	}
 
@@ -320,6 +357,7 @@ export class Player extends EffectsEngine {
 		chn.dwFlags &= ~(D.CHN_VIBRATO | D.CHN_TREMOLO);
 		if(!this.behaviour(D.kITVibratoTremoloPanbrello)) chn.nPanbrelloOffset = 0;
 		chn.nCommand = D.CMD_NONE;
+		chn.m_plugParamValueStep = 0;
 		chn.rowCommand.assign(m);
 	}
 
@@ -451,7 +489,29 @@ export class Player extends EffectsEngine {
 			}
 			chn.dwFlags |= D.CHN_FASTVOLRAMP;
 		}
+		// Plugin tremor
+		if(chn.nCommand === D.CMD_TREMOR && vol !== 0 && chn.nVolume > 0 && isNote(chn.nLastNote)) this.getInstrumentPlugin(chn)?.noteOn();
 		return vol;
+	}
+
+	/** Triggers arpeggio notes of the plugin of an instrument. */
+	private ProcessPluginArpeggio(chn: ModChannel, nChn: number): void {
+		if(!this.getInstrumentPlugin(chn)) return;
+		const s = this.m_PlayState, cell = chn.rowCommand;
+		const arpOnRow = cell.command === D.CMD_ARPEGGIO;
+		let arpNote: number = D.NOTE_NONE;
+		if(arpOnRow) {
+			const step = (s.m_nTickCount % (s.m_nMusicSpeed + s.m_nFrameDelay)) % 3;
+			if(step === 1) arpNote += chn.nArpeggio >> 4;
+			else if(step === 2) arpNote += chn.nArpeggio & 0x0F;
+		}
+		// Trigger a new note if there's an arpeggio on this row (unless the note was triggered before or by the pattern on this tick),
+		// or to end an arpeggio that is still active, unless there's something else that would stop it anyway.
+		if(arpOnRow ? chn.nArpeggioLastNote !== arpNote && (!chn.isFirstTick || !cell.isNote() || cell.isTonePortamento())
+			: (cell.note === D.NOTE_NONE || cell.isTonePortamento()) && chn.nArpeggioLastNote !== D.NOTE_NONE) {
+			this.SendMIDINote(nChn, arpNote | MIDI_NOTE_ARPEGGIO, chn.nVolume);
+		}
+		chn.nArpeggioLastNote = arpNote;
 	}
 
 	private IsEnvelopeProcessed(chn: ModChannel, env: number): boolean {
@@ -750,9 +810,9 @@ export class Player extends EffectsEngine {
 			const l = Math.abs(delta);
 			const up = delta >= 0;
 			period = Math.min(period, INT32_MAX >> 8) * 256;
-			delta = muldiv(period, (up ? upTable : downTable)[l >> 2], 0x10000) - period;
+			delta = Math.min(muldiv(period, (up ? upTable : downTable)[l >> 2], 0x10000), INT32_MAX) - period;
 			if(l & 0x03) {
-				delta += muldiv(period, (up === useFreq ? T.FineLinearSlideUpTable : T.FineLinearSlideDownTable)[l & 0x03], 0x10000) - period;
+				delta += Math.min(muldiv(period, (up === useFreq ? T.FineLinearSlideUpTable : T.FineLinearSlideDownTable)[l & 0x03], 0x10000), INT32_MAX) - period;
 			}
 			return INT32_MAX - period >= delta ? [idiv(period + delta, 256), delta & 0xFF] : [INT32_MAX >> 8, 0];
 		}
@@ -804,7 +864,7 @@ export class Player extends EffectsEngine {
 		const n1 = n >> 8;
 		n >>= 2;
 		const df1 = table[n1], df2 = table[n1 + 1] ?? 0;
-		period = muldiv(period, df1 + idiv((df2 - df1) * (n & 0x3F), 64), 256);
+		period = Math.min(muldiv(period, df1 + idiv((df2 - df1) * (n & 0x3F), 64), 256), INT32_MAX);
 		return [idiv(period, 256), period & 0xFF];
 	}
 
@@ -980,6 +1040,7 @@ export class Player extends EffectsEngine {
 				}
 				period = chn.glissandoPeriod;
 			}
+			if(this.m_plugins.length) this.ProcessPluginArpeggio(chn, nChn);
 			period = this.ProcessArpeggio(chn, period);
 
 			// Preserve Amiga freq limits. In ST3, the frequency is always clamped to periods 113 to 856, while in ProTracker the limit depends on the finetune value.

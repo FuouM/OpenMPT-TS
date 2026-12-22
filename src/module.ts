@@ -5,6 +5,7 @@
 import { defaultChannelSettings } from './channel.ts';
 import { decodeText } from './charset.ts';
 import * as D from './defs.ts';
+import { unpackContainer } from './loaders/containers.ts';
 import { LOADERS } from './loaders/index.ts';
 import type { ModuleFactory } from './loaders/types.ts';
 import { upgradeModule } from './loaders/upgrade.ts';
@@ -34,7 +35,8 @@ export class SoundFile extends Player {
 		}
 		if(!removed) return;
 		orders.splice(0, orders.length, ...orders.filter(o => o !== pat));
-		for(const index of new Set(orders)) {
+		// Patterns that are used several times are adjusted several times.
+		for(const index of orders) {
 			this.Patterns[index]?.forEach(m => {
 				if(m.command === D.CMD_POSITIONJUMP) m.param = newPosition[m.param] ?? m.param;
 			});
@@ -103,15 +105,22 @@ export class Module {
 		const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
 		const sampleRate = options.sampleRate ?? 48000;
 		if(!Number.isInteger(sampleRate) || sampleRate < 1000 || sampleRate > 768000) throw new RangeError(`Invalid sample rate: ${sampleRate}`);
+		const container = unpackContainer(bytes);
 		const create: ModuleFactory = (type, numChannels) => new SoundFile(type, numChannels);
 		let snd: SoundFile | null = null;
 		for(const load of LOADERS) {
-			snd = load(bytes, create);
+			snd = load(container?.data ?? bytes, create);
 			if(snd) break;
 		}
 		if(!snd) throw new Error('Not a supported module file');
 		const loaded = snd;
+		if(container) loaded.containerType ||= container.type;
 		loaded.finishLoading(() => upgradeModule(loaded));
+		if(loaded.currentSequence) {
+			// Playback always starts with the first sequence, but using the tempo and speed of the one that was last edited.
+			loaded.currentSequence = 0;
+			loaded.m_visitedRows.initialize();
+		}
 		loaded.SetMixingFreq(sampleRate);
 		this.soundFile = loaded;
 		this.interpolation = options.interpolation ?? 'sinc';

@@ -4,6 +4,8 @@
 // TypeScript port of soundlib/Load_mod.cpp.
 
 import * as D from '../defs.ts';
+import { ModInstrument } from '../instrument.ts';
+import { Event, type SynthEvent } from '../instrumentsynth.ts';
 import { ModCommand } from '../modcommand.ts';
 import type { SoundFile } from '../module.ts';
 import { clamp, FileReader, spacePadded } from '../util.ts';
@@ -11,6 +13,7 @@ import { cleanSampleName, convertModCommand, convertMODSample, decodeMODPatternE
 import { encodedSize, readSample, type SampleFormat } from './sampleio.ts';
 import type { ModuleFactory } from './types.ts';
 
+const TAKETRACKER_MAGIC = '\x8B\xBE\xB4\xBA\x8B\xAD\xBE\xBC\xB4\xBA\xAD\xBA\xBB\xFF\xA8\xB6\xAB\xB7\xFF\xA9\xBA\xAD\xAC\xB6\xB0\xB1\xFF\xEF\xF1\xE6\xBA\xFE\xFE\xFE\xFE\xFE';
 const ENABLE_MOD_PANNING_THRESHOLD = 0x30;
 
 interface Magic {
@@ -77,9 +80,53 @@ function checkMagic(magic: string): Magic | null {
 }
 
 function readSwapped(file: FileReader, count: number, swap: boolean): Uint8Array {
-	const b = file.bytes(count);
-	if(swap) for(let i = 0; i + 1 < count; i += 2) [b[i], b[i + 1]] = [b[i + 1], b[i]];
+	const start = file.position, complete = file.canRead(count), b = file.bytes(count);
+	// The cursor only moves past complete data, i.e. incomplete data at the end of the file is read again.
+	if(!complete) file.seek(start);
+	else if(swap) for(let i = 0; i + 1 < count; i += 2) [b[i], b[i + 1]] = [b[i + 1], b[i]];
 	return b;
+}
+
+/** His Master's Noise "Mupp" instrument extensions: 28 short waveforms and a script are stored in a pattern. */
+function loadMuppInstruments(file: FileReader, snd: SoundFile): void {
+	let muppCount = 0;
+	for(let i = 1; i <= 31; i++) {
+		file.seek(20 + (i - 1) * 30);
+		if(!file.magic('Mupp')) continue;
+		if(!snd.m_nInstruments) {
+			snd.m_playBehaviour[D.kMODSampleSwap] = 1;
+			snd.m_nInstruments = 31;
+			for(let j = 1; j <= 31; j++) {
+				const ins = (snd.Instruments[j] = new ModInstrument(j));
+				ins.name = snd.Samples[j].name;
+			}
+		}
+		const [muppPattern, loopStart, loopEnd] = file.exact(3);
+		file.seek(1084 + 1024 * muppPattern);
+		const startSample = snd.m_nSamples + 1;
+		snd.setNumSamples(snd.m_nSamples + 28);
+		for(let j = startSample; j <= snd.m_nSamples; j++) {
+			const smp = snd.Samples[j];
+			smp.nLength = smp.nLoopEnd = 32;
+			smp.nFineTune = snd.Samples[i].nFineTune;
+			smp.nVolume = snd.Samples[i].nVolume;
+			smp.uFlags = D.CHN_LOOP;
+			readSample(smp, file, { bits: 8, stereo: false, encoding: 'signed' });
+		}
+		const ins = snd.Instruments[i]!;
+		ins.Keyboard.fill(startSample);
+		const events: SynthEvent[] = [];
+		const waveforms = file.exact(64), volumes = file.exact(64);
+		for(let pos = 0; pos < 64; pos++) {
+			events.push(Event.Mupp_SetWaveform(muppCount, waveforms[pos], volumes[pos]));
+			if(pos === loopEnd && loopStart <= loopEnd) {
+				events.push(Event.Jump(loopStart));
+				break;
+			}
+		}
+		ins.synthScripts.push(events);
+		muppCount++;
+	}
 }
 
 export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | null {
@@ -262,7 +309,7 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	if(isInconexia) behaviour[D.kMODIgnorePanning] = 1;
 
 	let anyADPCM = false;
-	file.seek(info.patternDataOffset + readChannels * 64 * 4 * numPatterns) || file.skip(file.length);
+	file.seek(info.patternDataOffset + readChannels * 64 * 4 * numPatterns);
 	for(let i = 1; i <= 31; i++) {
 		const smp = snd.Samples[i];
 		if(!smp.nLength) continue;
@@ -279,6 +326,11 @@ export function loadMOD(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 		readSample(smp, file, format);
 		file.seek(next);
 	}
+	// XOR with 0xDF gives the message "TakeTrackered with version 0.9E!!!!!"
+	if(numChannels <= 16 && file.magic(TAKETRACKER_MAGIC)) info.tracker = 'TakeTracker';
+	else if(isMdKd && file.magic('\0\x11\x55\x33\x22\x11') && file.canRead(3)) info.tracker = 'Tetramed'; // 3 more bytes that differ between modules and Tetramed version, purpose unknown
+
+	if(isHMNT) loadMuppInstruments(file, snd);
 
 	// ProTracker's one-shot loops and sample swapping need a silent dummy sample.
 	const dummy = snd.Samples[0];

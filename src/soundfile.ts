@@ -13,10 +13,13 @@ import type { MixPluginSlot } from './mixplugin.ts';
 import { MidiMacroConfig } from './macros.ts';
 import { isNote, Pattern } from './modcommand.ts';
 import { AmigaFilter } from './paula.ts';
+import { createPlugin } from './plugins/manager.ts';
+import type { MixPlugin } from './plugins/plugin.ts';
 import { RowVisitor } from './rowvisitor.ts';
 import { ModSample } from './sample.ts';
 import { ModSequence } from './sequence.ts';
 import type { Charset } from './charset.ts';
+import { resizeTempoSwing } from './temposwing.ts';
 import { TuningCollection } from './tuning.ts';
 import { clamp, muldiv } from './util.ts';
 
@@ -45,24 +48,40 @@ export interface MixLevelConfig {
 	useGlobalPreAmp: boolean;
 	panningMode: number;
 	extraSampleAttenuation: number;
+	/** Factor between the mix buffer and the input of plugins; its reciprocal is used for the output. */
+	floatToInt: number;
 }
 
 function mixLevelConfig(level: number): MixLevelConfig {
 	switch(level) {
 	case D.MixLevels.Original:
 	case D.MixLevels.v1_17RC1:
-		return { globalVolumeAppliesToMaster: false, useGlobalPreAmp: true, panningMode: D.PanningMode.Undetermined, extraSampleAttenuation: D.MIXING_ATTENUATION };
+		return {
+			globalVolumeAppliesToMaster: false, useGlobalPreAmp: true, panningMode: D.PanningMode.Undetermined, extraSampleAttenuation: D.MIXING_ATTENUATION,
+			floatToInt: level === D.MixLevels.Original ? 2 ** 28 : 2 ** 31,
+		};
 	case D.MixLevels.v1_17RC2:
-		return { globalVolumeAppliesToMaster: true, useGlobalPreAmp: true, panningMode: D.PanningMode.Undetermined, extraSampleAttenuation: D.MIXING_ATTENUATION };
+		return {
+			globalVolumeAppliesToMaster: true, useGlobalPreAmp: true, panningMode: D.PanningMode.Undetermined, extraSampleAttenuation: D.MIXING_ATTENUATION,
+			floatToInt: D.MIXING_SCALEF,
+		};
 	case D.MixLevels.Compatible:
 	case D.MixLevels.CompatibleFT2:
 		return {
-			globalVolumeAppliesToMaster: true, useGlobalPreAmp: false, extraSampleAttenuation: 1,
+			globalVolumeAppliesToMaster: true, useGlobalPreAmp: false, extraSampleAttenuation: 1, floatToInt: D.MIXING_SCALEF,
 			panningMode: level === D.MixLevels.Compatible ? D.PanningMode.NoSoftPanning : D.PanningMode.FT2Panning,
 		};
 	default:
-		return { globalVolumeAppliesToMaster: true, useGlobalPreAmp: false, panningMode: D.PanningMode.SoftPanning, extraSampleAttenuation: 0 };
+		return { globalVolumeAppliesToMaster: true, useGlobalPreAmp: false, panningMode: D.PanningMode.SoftPanning, extraSampleAttenuation: 0, floatToInt: D.MIXING_SCALEF };
 	}
+}
+
+export interface FileHistory {
+	/** Date and time at which the file was loaded in the tracker, in the format of FAT file systems, or 0 */
+	fatDate: number;
+	fatTime: number;
+	/** Time the file was open in the editor, in 1/18.2 seconds */
+	openTime: number;
 }
 
 export class SoundFileBase {
@@ -78,6 +97,8 @@ export class SoundFileBase {
 	currentSequence = 0;
 	/** Plugin slots, starting at index 0. Unused slots may be null. */
 	readonly m_MixPlugins: (MixPluginSlot | null)[] = [];
+	/** Instances of the plugins by slot; empty if the module has none that is supported. */
+	m_plugins: (MixPlugin | null)[] = [];
 	/** Custom tunings that the instruments can use. */
 	readonly m_tunings = new TuningCollection();
 	readonly m_MidiCfg = new MidiMacroConfig();
@@ -119,6 +140,8 @@ export class SoundFileBase {
 	/** Version of OpenMPT that saved the file, as 0xAABBCCDD, or 0. */
 	m_dwLastSavedWithVersion = 0;
 	m_dwCreatedWithVersion = 0;
+	/** Edit history that Impulse Tracker and OpenMPT store in their files. */
+	m_fileHistory: FileHistory[] = [];
 	m_tempoSwing: number[] = [];
 
 	m_nMixingFreq = 48000;
@@ -158,6 +181,23 @@ export class SoundFileBase {
 	insertPattern(index: number, numRows: number): Pattern {
 		while(this.Patterns.length <= index) this.Patterns.push(null);
 		return (this.Patterns[index] = new Pattern(numRows, this.GetNumChannels()));
+	}
+	/** Adds a pattern in the first free slot and returns its index. */
+	insertAnyPattern(numRows: number): number {
+		const free = this.Patterns.indexOf(null), index = free < 0 ? this.Patterns.length : free;
+		this.insertPattern(index, numRows);
+		return index;
+	}
+	/** Changes the length of a pattern by adding or removing rows at its end. */
+	resizePattern(index: number, numRows: number): Pattern {
+		const old = this.Patterns[index]!, pattern = this.insertPattern(index, numRows);
+		pattern.name = old.name;
+		pattern.setSignature(old.rowsPerBeat, old.rowsPerMeasure);
+		pattern.tempoSwing = old.tempoSwing;
+		for(let row = 0; row < Math.min(numRows, old.numRows); row++) {
+			for(let chn = 0; chn < pattern.numChannels; chn++) pattern.set(row, chn, old.get(row, chn));
+		}
+		return pattern;
 	}
 	/** Sets the number of samples and creates the missing ones. */
 	setNumSamples(count: number): void {
@@ -204,6 +244,8 @@ export class SoundFileBase {
 	}
 	/** Changes the output sample rate. */
 	SetMixingFreq(freq: number): void {
+		// Plugins adapt to the new rate when they are used the next time.
+		if(freq !== this.m_nMixingFreq) for(const plugin of this.m_plugins) if(plugin) plugin.isResumed = false;
 		this.m_nMixingFreq = freq;
 		this.m_opl?.setSampleRate(freq);
 	}
@@ -245,6 +287,20 @@ export class SoundFileBase {
 		for(const chn of this.m_PlayState.Chn) chn.paulaState.init(this.m_nMixingFreq);
 	}
 
+	/** Creates all known plugins in the state that is stored in the module. */
+	protected createPlugins(): void {
+		const plugins = this.m_MixPlugins.map((slot, i) => (slot?.isValid() ? createPlugin(this, slot, i) : null));
+		this.m_plugins = plugins.some(plugin => plugin !== null) ? plugins : [];
+	}
+
+	/** The tempo in beats per minute; different from the tempo setting in most tempo modes. */
+	GetCurrentBPM(): number {
+		const s = this.m_PlayState;
+		if(this.m_nTempoMode === D.TempoMode.Modern) return s.m_nMusicTempo / D.TEMPO_FRACT;
+		const ticksPerBeat = s.m_nMusicSpeed * (s.m_nCurrentRowsPerBeat || 4);
+		return (this.m_nMixingFreq / (s.m_nSamplesPerTick * ticksPerBeat)) * 60;
+	}
+
 	/** Duration of the current tick in frames. */
 	protected GetTickDuration(state: PlayState): number {
 		const freq = this.m_nMixingFreq;
@@ -280,6 +336,7 @@ export class SoundFileBase {
 		for(const chn of this.ChnSettings) {
 			chn.nVolume = Math.min(chn.nVolume, 64);
 			if(chn.nPan > 256) chn.nPan = 128;
+			if(chn.nMixPlugin > D.MAX_MIXPLUGINS) chn.nMixPlugin = 0;
 		}
 		for(let i = 0; i <= this.m_nSamples; i++) {
 			const smp = this.Samples[i];
@@ -287,7 +344,7 @@ export class SoundFileBase {
 			smp.sanitizeLoops();
 			if(smp.HasSampleData()) {
 				smp.precomputeLoops(this.m_playBehaviour[D.kITPingPongMode] !== 0);
-			} else {
+			} else if(!(smp.uFlags & D.SMP_KEEPONDISK)) {
 				smp.nLength = smp.nLoopStart = smp.nLoopEnd = smp.nSustainStart = smp.nSustainEnd = 0;
 				smp.uFlags &= ~(D.CHN_LOOP | D.CHN_PINGPONGLOOP | D.CHN_SUSTAINLOOP | D.CHN_PINGPONGSUSTAIN);
 			}
@@ -299,11 +356,13 @@ export class SoundFileBase {
 			const ins = this.Instruments[i];
 			if(!ins) continue;
 			maxInstr = i;
-			ins.sanitize();
+			ins.sanitize(this.m_nType);
 		}
 		this.m_nInstruments = maxInstr;
 		if(!this.m_nDefaultRowsPerBeat && this.m_nTempoMode === D.TempoMode.Modern) this.m_nDefaultRowsPerBeat = 1;
-		this.m_nDefaultRowsPerMeasure = Math.max(this.m_nDefaultRowsPerMeasure, this.m_nDefaultRowsPerBeat);
+		this.m_nDefaultRowsPerMeasure = Math.min(Math.max(this.m_nDefaultRowsPerMeasure, this.m_nDefaultRowsPerBeat), D.MAX_ROWS_PER_MEASURE);
+		this.m_nDefaultRowsPerBeat = Math.min(this.m_nDefaultRowsPerBeat, D.MAX_ROWS_PER_BEAT);
+		if(this.m_tempoSwing.length) this.m_tempoSwing = resizeTempoSwing(this.m_tempoSwing, this.m_nDefaultRowsPerBeat);
 		this.m_nDefaultGlobalVolume = clamp(this.m_nDefaultGlobalVolume, 0, D.MAX_GLOBAL_VOLUME);
 		this.m_nSamplePreAmp = Math.min(this.m_nSamplePreAmp, D.MAX_PREAMP);
 		this.m_nVSTiVolume = Math.min(this.m_nVSTiVolume, D.MAX_PREAMP);
@@ -315,6 +374,7 @@ export class SoundFileBase {
 		this.m_MixPlugins.forEach((plug, i) => plug?.sanitize(i));
 		if(this.m_dwLastSavedWithVersion) upgrade();
 		this.SetMixLevels(this.m_nMixLevels);
+		this.createPlugins();
 		this.ResetPlayPos();
 	}
 

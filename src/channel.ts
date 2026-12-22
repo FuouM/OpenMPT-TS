@@ -280,7 +280,7 @@ export class ModChannel {
 			this.nRestoreCutoffOnNewNote = 0;
 		}
 	}
-	InstrumentControl(param: number): void {
+	InstrumentControl(param: number, songType: number): void {
 		switch(param & 0x0F) {
 		case 0x3: this.nNNA = D.NewNoteAction.NoteCut; break;
 		case 0x4: this.nNNA = D.NewNoteAction.Continue; break;
@@ -292,6 +292,11 @@ export class ModChannel {
 		case 0xA: this.PanEnv.flags |= D.ENV_ENABLED; break;
 		case 0xB: this.PitchEnv.flags &= ~D.ENV_ENABLED; break;
 		case 0xC: this.PitchEnv.flags |= D.ENV_ENABLED; break;
+		case 0xD: // S7D: Enable pitch envelope, force to play as pitch envelope
+		case 0xE: // S7E: Enable pitch envelope, force to play as filter envelope
+			if(songType !== D.MOD_TYPE_MPT) break;
+			this.PitchEnv.flags = (this.PitchEnv.flags & ~D.ENV_FILTER) | D.ENV_ENABLED | ((param & 0x0F) === 0xE ? D.ENV_FILTER : 0);
+			break;
 		}
 	}
 	PlayControl(param: number): void {
@@ -350,7 +355,7 @@ export class PlayState {
 	m_nGlobalVolumeRampAmount = 0;
 	m_nGlobalVolumeDestination = 0;
 	m_lHighResRampingGlobalVolume = 0;
-	m_flags = 0;
+	m_flags: number = D.SONG_POSITIONCHANGED;
 	readonly m_globalScriptState = new GlobalScriptState();
 	readonly ChnMix = new Uint16Array(D.MAX_CHANNELS);
 	readonly Chn: ModChannel[] = Array.from({ length: D.MAX_CHANNELS }, () => new ModChannel());

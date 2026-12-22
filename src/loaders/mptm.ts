@@ -3,15 +3,15 @@
 // BSD-3-Clause, see LICENSE.
 // TypeScript port of the OpenMPT extensions of MPTM files: CSoundFile::LoadMPTMProperties and its counterpart for saving
 // in soundlib/Load_it.cpp, and the serialization parts of soundlib/ModSequence.cpp, soundlib/patternContainer.cpp,
-// soundlib/pattern.cpp and TempoSwing in soundlib/Sndfile.cpp.
+// soundlib/pattern.cpp and the serialization of TempoSwing in soundlib/Sndfile.cpp.
 
 import { decodeText, encodeText, type Charset } from '../charset.ts';
 import * as D from '../defs.ts';
 import { ModCommand, type Pattern } from '../modcommand.ts';
 import { ModSequence } from '../sequence.ts';
 import type { SoundFileBase } from '../soundfile.ts';
+import { normalizeTempoSwing, resizeTempoSwing } from '../temposwing.ts';
 import { createTuning12TET, SerializationResult, type Tuning } from '../tuning.ts';
-import { clamp, muldivr } from '../util.ts';
 import { InStream, intId, OutStream, SsbRead, SsbWrite } from './ssb.ts';
 
 /** OpenMPT version that upstream's files are written with, 1.32.13.00. */
@@ -25,25 +25,8 @@ const ID_PATTERNS = 'mptPc';
 const ID_PATTERN = 'mptP';
 const ORIGINAL_TUNING = '->MPT_ORIGINAL_IT<-';
 
-/** Pattern with its own tempo swing, in units of 1 / 2^24 per row; empty if the pattern does not have one. */
-
 // Tempo swing
 
-const SWING_UNITY = 1 << 24;
-
-/** Makes the coefficients add up to exactly the regular tempo. */
-export function normalizeTempoSwing(swing: number[]): void {
-	if(!swing.length) return;
-	let sum = 0;
-	for(let i = 0; i < swing.length; i++) sum += swing[i] = clamp(swing[i], SWING_UNITY / 4, SWING_UNITY * 4);
-	sum = Math.floor(sum / swing.length);
-	let remain = SWING_UNITY * swing.length;
-	for(let i = 0; i < swing.length; i++) {
-		swing[i] = muldivr(swing[i], SWING_UNITY, sum);
-		remain -= swing[i];
-	}
-	swing[0] = (swing[0] + remain) >>> 0;
-}
 export function writeTempoSwing(stream: OutStream, swing: readonly number[]): void {
 	stream.u16(swing.length);
 	for(const v of swing) stream.u32(v);
@@ -217,9 +200,8 @@ export function readModPattern(stream: InStream, pat: Pattern): void {
 	let swing: number[] = [];
 	ssb.readItem('SWNG', s => { swing = readTempoSwing(s); });
 	if(swing.length) {
-		swing = Array.from({ length: pat.rowsPerBeat }, (_, i) => swing[i] ?? SWING_UNITY);
-		// Upstream does this when resizing and again when assigning the swing to the pattern, which is not idempotent
-		normalizeTempoSwing(swing);
+		// Upstream normalizes when resizing and again when assigning the swing to the pattern, which is not idempotent
+		swing = resizeTempoSwing(swing, pat.rowsPerBeat);
 		normalizeTempoSwing(swing);
 	}
 	pat.tempoSwing = swing;

@@ -32,6 +32,23 @@ export function schismTrackerVersion(cwtv: number, reserved: number): string {
 	return Number.isNaN(d.getTime()) ? 'Schism Tracker' : `Schism Tracker ${d.toISOString().slice(0, 10)}`;
 }
 
+/** Version of a file format, e.g. 0x0104 => 1.04. */
+export const formatVersion = (version: number): string => `${version >> 8}.${hex(version & 0xFF, 2).toLowerCase()}`;
+
+/** Only parts of the version number may be known (e.g. when reading the version from the IT or S3M file header). */
 export function openMPTVersion(version: number): string {
-	return [24, 16, 8, 0].map(shift => hex((version >>> shift) & 0xFF, 2)).join('.').replace(/^0/, '');
+	if(!version) return 'Unknown';
+	return (version & 0xFFFF ? [24, 16, 8, 0] : [24, 16]).map(shift => hex((version >>> shift) & 0xFF, shift === 24 ? 1 : 2)).join('.');
+}
+/** Test builds have a non-zero last part of the version number, but this was not always the case. */
+export const isTestVersion = (version: number): boolean =>
+	(version > 0x01170254 && version < 0x01180200 && version !== 0x01180000) || (version > 0x01180200 && (version & 0xFF) !== 0);
+
+/** Total edit time of a module (in 1/18.2 seconds) from the header of files saved with Impulse Tracker. It is encrypted since version 2.08. */
+export function decodeITEditTimer(cwtv: number, editTime: number): number {
+	if((cwtv & 0xFFF) < 0x0208) return editTime;
+	editTime ^= 0x4954524B; // 'ITRK'
+	editTime = -((editTime >>> 7) | (editTime << 25));
+	editTime = (editTime << 4) | (editTime >>> 28);
+	return (editTime ^ 0x4A54484C) >>> 0; // 'JTHL'
 }

@@ -26,7 +26,7 @@ export class MixPluginSlot {
 	/** Display name chosen by the user */
 	name = '';
 	libraryName = '';
-	pluginData = new Uint8Array(0);
+	pluginData: Uint8Array = new Uint8Array(0);
 	dryRatio = 0;
 	defaultProgram = 0;
 	editorX = 0;
@@ -48,7 +48,7 @@ export class MixPluginSlot {
 	set isAutoSuspendable(on: boolean) { this.setFlag(PluginRouting.AutoSuspend, on); }
 
 	/** Index of the plugin that receives the output, or null if it is sent to the master output. */
-	get outputPlugin(): number | null { return this.outputRouting >= 0x80 ? this.outputRouting - 0x80 : null; }
+	get outputPlugin(): number | null { return this.outputRouting >= 0x80 ? (this.outputRouting - 0x80) & 0xFF : null; }
 	set outputPlugin(index: number | null) { this.outputRouting = index !== null && index < MAX_MIXPLUGINS ? index + 0x80 : 0; }
 
 	/** Fixes invalid settings, including routing that would lead to an endless loop. */

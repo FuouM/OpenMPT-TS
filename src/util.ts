@@ -139,6 +139,8 @@ export class FileReader {
 		this.pos += avail;
 		return out;
 	}
+	/** Reads `count` bytes. If there are fewer bytes left, returns zeros and does not advance (upstream: ReadStruct, ReadArray). */
+	exact(count: number): Uint8Array { return this.canRead(count) ? this.bytes(count) : new Uint8Array(count); }
 	/** Reads `count` bytes as a byte string. */
 	str(count: number): string {
 		let s = '';
@@ -160,6 +162,8 @@ export class FileReader {
 		this.pos = end;
 		return r;
 	}
+	/** Sub-reader over a structure of `n` bytes. If there is not enough data left, all fields are zero and the cursor does not move. */
+	struct(n: number): FileReader { return this.canRead(n) ? this.chunk(n) : new FileReader(new Uint8Array(n)); }
 	/** Sub-reader over the given part of the file. Does not move the cursor. */
 	sub(pos: number, length = Infinity): FileReader {
 		const start = Math.min(pos, this.data.length);

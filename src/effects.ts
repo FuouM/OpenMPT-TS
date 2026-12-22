@@ -8,6 +8,7 @@ import * as D from './defs.ts';
 import type { ModInstrument } from './instrument.ts';
 import { expandMacro, splitMessages } from './macros.ts';
 import { isNote, isNoteOrEmpty, isPcNote, ModCommand } from './modcommand.ts';
+import type { MixPlugin } from './plugins/plugin.ts';
 import type { ModSample } from './sample.ts';
 import type { ModSequence } from './sequence.ts';
 import { SoundFileBase } from './soundfile.ts';
@@ -33,12 +34,15 @@ const GLOBALVOL_7BIT_FORMATS = ITMPT | D.MOD_TYPE_IMF | D.MOD_TYPE_J2B | D.MOD_T
 export const MOD2XMFineTune = (v: number): number => toInt8((v & 0xFF) << 4);
 export const XM2MODFineTune = (v: number): number => (v & 0xFF) >> 4;
 
+/** Flag for notes sent to plugins */
+export const MIDI_NOTE_ARPEGGIO = 0x200;
+
 const ST2TempoFactor = [140, 50, 25, 15, 10, 7, 6, 4, 3, 3, 2, 2, 2, 2, 1, 1];
 /** Converts a Scream Tracker 2 tempo to a regular one (in units of 1 / TEMPO_FRACT BPM). */
 export function ConvertST2Tempo(tempo: number): number {
 	const st2MixingRate = 23863; // Highest possible setting in ST2
-	let samplesPerTick = idiv(st2MixingRate, 50 - ((ST2TempoFactor[tempo >> 4] * (tempo & 0x0F)) >> 4));
-	if(samplesPerTick <= 0) samplesPerTick += 65536;
+	// The divisor underflows at tempos 06...0F, and as the division is unsigned, the result is 0 for all of them.
+	const samplesPerTick = idiv(st2MixingRate, (50 - ((ST2TempoFactor[tempo >> 4] * (tempo & 0x0F)) >> 4)) >>> 0) || 65536;
 	return Math.floor((st2MixingRate * 5 * D.TEMPO_FRACT + samplesPerTick) / (samplesPerTick * 2));
 }
 
@@ -48,6 +52,79 @@ export abstract class EffectsEngine extends SoundFileBase {
 	protected m_dryROfsVol = 0;
 
 	protected behaviour(flag: number): boolean { return this.m_playBehaviour[flag] !== 0; }
+
+	/** Slot of the plugin that is assigned to a channel, starting at 1, or 0. */
+	private getChannelPlugin(chn: ModChannel, nChn: number, respectMutes: boolean): number {
+		if((respectMutes && (chn.dwFlags & (D.CHN_MUTE | D.CHN_SYNCMUTE))) || (chn.dwFlags & D.CHN_NOFX)) return 0;
+		// If it looks like this is an NNA channel, we need to find the master channel.
+		return this.ChnSettings[chn.nMasterChn > 0 ? chn.nMasterChn - 1 : nChn]?.nMixPlugin ?? 0;
+	}
+	private getActiveInstrumentPlugin(chn: ModChannel, respectMutes: boolean): number {
+		const ins = chn.pModInstrument;
+		return ins && !(respectMutes && (ins.dwFlags & D.INS_MUTE)) ? ins.nMixPlug : 0;
+	}
+	/** The plugin into which a channel is mixed. */
+	protected getMixPlugin(chn: ModChannel, nChn: number): MixPlugin | null {
+		if(!this.m_plugins.length) return null;
+		return this.m_plugins[(this.getActiveInstrumentPlugin(chn, true) || this.getChannelPlugin(chn, nChn, true)) - 1] ?? null;
+	}
+	/** The plugin that receives the MIDI macros of a channel. */
+	private getMacroPlugin(chn: ModChannel, nChn: number): MixPlugin | null {
+		if(!this.m_plugins.length) return null;
+		return this.m_plugins[(this.getChannelPlugin(chn, nChn, false) || this.getActiveInstrumentPlugin(chn, false)) - 1] ?? null;
+	}
+	/** The plugin of the current instrument unless anything is muted. */
+	protected getInstrumentPlugin(chn: ModChannel): MixPlugin | null {
+		const ins = chn.pModInstrument;
+		if(!this.m_plugins.length || !ins || (ins.dwFlags & D.INS_MUTE) || (chn.dwFlags & (D.CHN_MUTE | D.CHN_SYNCMUTE))) return null;
+		return this.m_plugins[ins.nMixPlug - 1] ?? null;
+	}
+
+	/** Sends a note to the given plugin or the one of the instrument. */
+	protected SendMIDINote(nChn: number, note: number, volume: number, plugin: MixPlugin | null = null): void {
+		const chn = this.m_PlayState.Chn[nChn], ins = chn.pModInstrument;
+		if(!ins || !ins.HasValidMIDIChannel()) return;
+		plugin ??= this.m_plugins[ins.nMixPlug - 1] ?? null;
+		if(!plugin) return;
+		if(isNote(note & 0xFF) && volume > 0) plugin.noteOn();
+		if(note < D.NOTE_MIN_SPECIAL) chn.nLeftVU = chn.nRightVU = 0xFF;
+	}
+
+	/** Sends the note and volume of the current pattern cell to a plugin. */
+	private ProcessMidiOut(nChn: number): void {
+		const chn = this.m_PlayState.Chn[nChn], ins = chn.pModInstrument;
+		if(!this.m_plugins.length || !ins || !ins.HasValidMIDIChannel()) return;
+		if((chn.dwFlags & (D.CHN_MUTE | D.CHN_SYNCMUTE)) || (ins.dwFlags & D.INS_MUTE)) return;
+		const plugin = this.getMixPlugin(chn, nChn);
+		if(!plugin) return;
+		const target = this.behaviour(D.kMIDINotesFromChannelPlugin) ? plugin : null;
+		const cell = chn.rowCommand, note = cell.note;
+		const realNote = isNote(note) ? ins.NoteMap[note - D.NOTE_MIN] : note;
+
+		// Check for volume commands
+		let vol = 0xFF;
+		if(cell.volcmd === D.VOLCMD_VOLUME) vol = Math.min(cell.vol, 64) * 2;
+		else if(cell.command === D.CMD_VOLUME) vol = Math.min(cell.param, 64) * 2;
+		else if(cell.command === D.CMD_VOLUME8) vol = (cell.param + 1) >> 1;
+		const hasVolCommand = vol !== 0xFF;
+
+		if(this.behaviour(D.kMIDICCBugEmulation)) {
+			if(note !== D.NOTE_NONE) this.SendMIDINote(nChn, realNote, chn.nVolume, target);
+			return;
+		}
+		if(note !== D.NOTE_NONE && (this.behaviour(D.kPluginIgnoreTonePortamento) || !cell.isTonePortamento())) {
+			let velocity = 4 * ins.nGlobalVol;
+			if(ins.pluginVelocityHandling === D.PLUGIN_VELOCITYHANDLING_CHANNEL) velocity = hasVolCommand ? vol * 2 : chn.nVolume;
+			velocity += chn.nVolSwing * (this.behaviour(D.kITSwingBehaviour) ? 4 : 1);
+			this.SendMIDINote(nChn, realNote, clamp(velocity, 0, 256), target);
+		}
+
+		const volumeOnNote = ins.pluginVelocityHandling === D.PLUGIN_VELOCITYHANDLING_VOLUME;
+		const hasNote = this.behaviour(D.kMIDIVolumeOnNoteOffBug) ? note !== D.NOTE_NONE : isNote(note);
+		if((hasNote ? volumeOnNote : hasVolCommand) && ins.pluginVolumeHandling === D.PLUGIN_VOLUMEHANDLING_DRYWET) {
+			plugin.setDryRatio(f32(1 - f32((hasVolCommand ? vol : 2 * ins.nGlobalVol) / 127)));
+		}
+	}
 
 	InstrumentChange(playState: PlayState, channel: number, instr: number, bPorta: boolean, bUpdVol: boolean, bResetEnv = true): void {
 		const chn = playState.Chn[channel];
@@ -725,7 +802,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 			let bPorta = chn.rowCommand.isTonePortamento();
 			let nStartTick = 0;
 			chn.isFirstTick = (this.m_PlayState.m_flags & D.SONG_FIRSTTICK) !== 0;
-			if(isPcNote(chn.rowCommand.note) || (cmd === D.CMD_NONE && chn.m_plugParamValueStep !== 0)) this.ProcessPcNote(chn, nChn);
+			if(this.m_plugins.length && (isPcNote(chn.rowCommand.note) || (cmd === D.CMD_NONE && chn.m_plugParamValueStep !== 0))) this.ProcessPcNote(chn);
 			if(isPcNote(chn.rowCommand.note)) {
 				chn.rowCommand.clear();
 				instr = volcmd = vol = cmd = param = 0;
@@ -946,6 +1023,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 				}
 				if(instr) {
 					let oldSample = chn.pModSample;
+					const oldPlugin = this.getMixPlugin(chn, nChn);
 					this.InstrumentChange(this.m_PlayState, nChn, instr, bPorta, true);
 					this.patchOPL(chn, nChn, true);
 					if(this.m_nType === D.MOD_TYPE_MOD) {
@@ -954,8 +1032,13 @@ export abstract class EffectsEngine extends SoundFileBase {
 						if(!this.behaviour(D.kITInstrWithNoteOff) || isNote(note)) chn.nNewIns = 0;
 					}
 					if(oldSample !== null && oldSample !== chn.pModSample) {
-						this.m_dryLOfsVol += chn.nLOfs;
-						this.m_dryROfsVol += chn.nROfs;
+						if(oldPlugin) {
+							oldPlugin.volDecayL += chn.nLOfs;
+							oldPlugin.volDecayR += chn.nROfs;
+						} else {
+							this.m_dryLOfsVol += chn.nLOfs;
+							this.m_dryROfsVol += chn.nROfs;
+						}
 						chn.nLOfs = 0;
 						chn.nROfs = 0;
 					}
@@ -1007,6 +1090,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 				if (volcmd === D.VOLCMD_PANNING) {
 					this.Panning(chn, vol, Pan6bit);
 				}
+				if(this.m_nInstruments) this.ProcessMidiOut(nChn);
 			}
 			if(this.behaviour(D.kST3NoMutedChannels) && (this.ChnSettings[nChn].dwFlags & D.CHN_MUTE))
 				continue;
@@ -1373,6 +1457,9 @@ export abstract class EffectsEngine extends SoundFileBase {
 			case D.CMD_REVERSEOFFSET:
 				this.ReverseSampleOffset(chn, param);
 				break;
+			case D.CMD_DBMECHO:
+				if(!this.m_PlayState.m_nTickCount) this.ToggleDbmEcho(nChn, param >> 4, param & 0x0F);
+				break;
 			case D.CMD_DIGIREVERSESAMPLE:
 				this.DigiBoosterSampleReverse(chn, param);
 				break;
@@ -1509,7 +1596,35 @@ export abstract class EffectsEngine extends SoundFileBase {
 	}
 
 	/** Extended pattern cells that control plugin parameters. */
-	protected ProcessPcNote(_chn: ModChannel, _nChn: number): void {}
+	private ProcessPcNote(chn: ModChannel): void {
+		const s = this.m_PlayState, cell = chn.rowCommand;
+		const targetValue = f32((cell.command * 256 + cell.param) / 999);
+		if(cell.note === D.NOTE_PC) this.m_plugins[cell.instr - 1]?.setParameter(cell.volcmd * 256 + cell.vol, targetValue);
+		// The row data is cleared after the first tick, so the following ticks are recognised by the step.
+		// The effect column must be empty because MIDI macros use the step as well.
+		if(cell.note !== D.NOTE_PCS && (cell.command !== D.CMD_NONE || chn.m_plugParamValueStep === 0)) return;
+		const firstTick = (s.m_flags & D.SONG_FIRSTTICK) !== 0;
+		if(firstTick) chn.m_RowPlug = cell.instr;
+		const plugin = this.m_plugins[chn.m_RowPlug - 1];
+		if(!plugin) return;
+		if(firstTick) {
+			chn.m_RowPlugParam = cell.volcmd * 256 + cell.vol;
+			chn.m_plugParamTargetValue = targetValue;
+			chn.m_plugParamValueStep = f32(f32(targetValue - plugin.getParameter(chn.m_RowPlugParam)) / s.TicksOnRow());
+		}
+		// On the last tick, the parameter is set exactly to the target value.
+		if(s.m_nTickCount + 1 === s.TicksOnRow()) plugin.setParameter(chn.m_RowPlugParam, chn.m_plugParamTargetValue);
+		else plugin.modifyParameter(chn.m_RowPlugParam, chn.m_plugParamValueStep);
+	}
+
+	/** Turns the DSP echo of DigiBooster Pro on or off, for a single channel or (type 1) for all of them. */
+	private ToggleDbmEcho(nChn: number, type: number, enable: number): void {
+		if(type > 2 || enable > 1) return;
+		for(let i = type === 1 ? 0 : nChn; i < (type === 1 ? this.GetNumChannels() : nChn + 1); i++) {
+			const chn = this.m_PlayState.Chn[i];
+			chn.dwFlags = enable ? chn.dwFlags | D.CHN_NOFX : chn.dwFlags & ~D.CHN_NOFX;
+		}
+	}
 
 	private SetFinetune(chn: ModChannel, nChn: number, isSmooth: boolean): void {
 		const state = this.m_PlayState;
@@ -2271,7 +2386,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 						}
 						break;
 					default:
-						chn.InstrumentControl(param);
+						chn.InstrumentControl(param, this.m_nType);
 						break;
 					}
 					break;
@@ -2537,6 +2652,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 			chn.nVolume = vol;
 			if(this.m_nInstruments) {
 				chn.rowCommand.note = note;
+				this.ProcessMidiOut(nChn);
 			}
 			if((this.m_nType & ITMPT) && chn.rowCommand.note === D.NOTE_NONE && oldPeriod !== 0)
 				chn.nPeriod = oldPeriod;
@@ -2782,7 +2898,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 		smp.precomputeLoops(this.behaviour(D.kITPingPongMode));
 	}
 
-	/** Runs a Zxx macro. Only OpenMPT's internal filter messages have an effect. */
+	/** Runs a Zxx macro. Only OpenMPT's internal messages for filters and plugin parameters have an effect. */
 	protected ProcessMIDIMacro(nChn: number, isSmooth: boolean, macro: string, param: number): void {
 		const chn = this.m_PlayState.Chn[nChn];
 		const ins = chn.pModInstrument;
@@ -2825,15 +2941,15 @@ export abstract class EffectsEngine extends SoundFileBase {
 			}
 		});
 		if(updateZxxParam < 0x80) chn.lastZxxParam = updateZxxParam;
-		for(const msg of splitMessages(data)) this.SendMIDIData(chn, isSmooth, msg);
+		for(const msg of splitMessages(data)) this.SendMIDIData(chn, nChn, isSmooth, msg);
 	}
 
 	private CalculateSmoothParamChange(currentValue: number, param: number): number {
 		const ticksLeft = this.m_PlayState.TicksOnRow() - this.m_PlayState.m_nTickCount;
-		return ticksLeft > 1 ? f32(currentValue + f32((param - currentValue) / ticksLeft)) : param;
+		return ticksLeft > 1 ? f32(currentValue + f32(f32(param - currentValue) / ticksLeft)) : param;
 	}
 
-	private SendMIDIData(chn: ModChannel, isSmooth: boolean, msg: readonly number[]): void {
+	private SendMIDIData(chn: ModChannel, nChn: number, isSmooth: boolean, msg: readonly number[]): void {
 		if(msg[0] === 0xFA || msg[0] === 0xFC || msg[0] === 0xFF) {
 			// Start song, stop song, MIDI reset: also resets all filters
 			for(let i = 0; i < this.GetNumChannels(); i++) {
@@ -2841,8 +2957,20 @@ export abstract class EffectsEngine extends SoundFileBase {
 				this.m_PlayState.Chn[i].nResonance = 0;
 			}
 		}
-		if(msg.length !== 4 || msg[0] !== 0xF0 || msg[1] !== 0xF0) return;
-		const code = msg[2], param = msg[3];
+		if(msg.length !== 4 || msg[0] !== 0xF0 || (msg[1] !== 0xF0 && msg[1] !== 0xF1)) return;
+		const code = msg[2], param = msg[3], isExtended = msg[1] === 0xF1;
+		if(isExtended || code === 0x03 || code >= 0x80) {
+			const plugin = param < 0x80 ? this.getMacroPlugin(chn, nChn) : null;
+			if(!plugin) return;
+			if(!isExtended && code === 0x03) {
+				const ratio = f32((127 - param) / 127);
+				plugin.setDryRatio(isSmooth ? this.CalculateSmoothParamChange(plugin.dryRatio, ratio) : ratio);
+			} else {
+				const index = isExtended ? 0x80 + code : code & 0x7F, value = f32(param / 127);
+				plugin.setParameter(index, isSmooth ? this.CalculateSmoothParamChange(plugin.getParameter(index), value) : value);
+			}
+			return;
+		}
 		if(code === 0x00 && param < 0x80) {
 			chn.nCutOff = isSmooth ? roundHalfAway(this.CalculateSmoothParamChange(chn.nCutOff, param)) : param;
 			chn.nRestoreCutoffOnNewNote = 0;
@@ -2856,7 +2984,7 @@ export abstract class EffectsEngine extends SoundFileBase {
 		}
 		const cutoff = this.SetupChannelFilter(chn, !(chn.dwFlags & D.CHN_FILTER));
 		// Cutoff doubles as modulator intensity for FM instruments
-		if(code === 0x00 && cutoff >= 0 && (chn.dwFlags & D.CHN_ADLIB) && this.m_opl) this.m_opl.Volume(this.m_PlayState.Chn.indexOf(chn), idiv(cutoff, 4), true);
+		if(code === 0x00 && cutoff >= 0 && (chn.dwFlags & D.CHN_ADLIB) && this.m_opl) this.m_opl.Volume(nChn, idiv(cutoff, 4), true);
 	}
 
 	private CutOffToFrequency(cutoff: number, envModifier: number): number {

@@ -65,6 +65,17 @@ export class ModSample {
 		return true;
 	}
 
+	/** Copies the waveform of another sample, including its bit depth and number of channels. The length must be set already and is limited to that of the source. */
+	copyWaveform(from: ModSample): boolean {
+		if(!from.HasSampleData()) return false;
+		this.nLength = Math.min(this.nLength, from.nLength);
+		this.setFlag(D.CHN_16BIT, from.is16Bit);
+		this.setFlag(D.CHN_STEREO, (from.uFlags & D.CHN_STEREO) !== 0);
+		if(!this.allocate()) return false;
+		this.data!.set(from.data!.subarray(from.start, from.start + this.nLength * from.numChannels), this.start);
+		return true;
+	}
+
 	sanitizeLoops(): void {
 		this.nSustainEnd = Math.min(this.nSustainEnd, this.nLength);
 		this.nLoopEnd = Math.min(this.nLoopEnd, this.nLength);
@@ -123,6 +134,10 @@ export class ModSample {
 			this.allocate();
 			this.adlib = patch.slice(0, 12);
 		}
+	}
+	/** Cue points that are useful for extending the regular offset command. */
+	set16BitCuePoints(): void {
+		for(let i = 0; i < 9; i++) this.cues[i] = (i + 1) << 16;
 	}
 	setDefaultCuePoints(): void {
 		for(let i = 0; i < 9; i++) this.cues[i] = (i + 1) << 11;

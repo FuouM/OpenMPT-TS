@@ -36,6 +36,18 @@ export function encodedSize(f: SampleFormat, length: number): number {
 	return length * bytesPerPoint(f) * channels;
 }
 
+/** Some formats store the properties of a sample in several fields. Combinations that make no sense result in silence. */
+function isSupported({ bits, stereo, encoding, normalize }: SampleFormat): boolean {
+	switch(encoding) {
+	case 'float': return bits >= 32;
+	case 'signed': return bits < 64 || !normalize;
+	case 'unsigned': case 'delta': return bits <= 16;
+	case 'ulaw': case 'alaw': return bits === 16;
+	case 'adpcm': case 'delta8to16': return !stereo;
+	default: return true;
+	}
+}
+
 /** Reads the waveform of `sample`, whose length must have been set. Advances the reader past the consumed data. */
 export function readSample(sample: ModSample, file: FileReader, f: SampleFormat): void {
 	sample.nLength = Math.min(sample.nLength, D.MAX_SAMPLE_LENGTH);
@@ -64,6 +76,7 @@ export function readSample(sample: ModSample, file: FileReader, f: SampleFormat)
 		sample.nLength = 0;
 		return;
 	}
+	if(!isSupported(f)) return;
 	const out = sample.data!;
 	switch(f.encoding) {
 	case 'it214':
@@ -83,9 +96,10 @@ export function readSample(sample: ModSample, file: FileReader, f: SampleFormat)
 		if(size > 4) storeBytes(sample, decompressDMF(file, sample.nLength * (f.bits / 8)));
 		return;
 	}
-	const src = file.data.subarray(start, start + size);
+	let src = file.data.subarray(start, start + size);
 	if(f.encoding === 'adpcm') {
 		if(size >= 16) {
+			file.skip(size);
 			let delta = 0, o = sample.start;
 			for(let i = 16; i < src.length; i++) {
 				delta += src[src[i] & 0x0F];
@@ -94,13 +108,15 @@ export function readSample(sample: ModSample, file: FileReader, f: SampleFormat)
 				out[o++] = delta;
 			}
 		}
-		file.skip(size);
 		return;
 	}
 	const bytes = bytesPerPoint(f);
+	// Incomplete frames at the end of the file are not consumed.
+	const left = Math.min(sample.nLength * bytes, size);
+	src = src.subarray(0, f.stereo && !f.interleaved ? size - (left % bytes) - ((size - left) % bytes) : size - (size % (bytes * channels)));
+	file.skip(src.length);
 	if(f.bits > 16) {
 		readWide(sample, src, f, channels);
-		file.skip(size);
 		return;
 	}
 	const offset = f.encoding === 'unsigned' ? (f.bits === 16 ? 0x8000 : 0x80) : 0;
@@ -126,7 +142,6 @@ export function readSample(sample: ModSample, file: FileReader, f: SampleFormat)
 	if(f.encoding === 'mt2' && f.stereo) {
 		for(let i = 0, o = sample.start; i < sample.nLength; i++, o += 2) out[o + 1] = out[o] + out[o + 1];
 	}
-	file.skip(size);
 }
 
 /** Reads integer or floating point samples with more than 16 bits and converts them to 16 bits. */
@@ -225,7 +240,10 @@ export function unpackAMS(src: Uint8Array, size: number, packCharacter: number):
 function decompressMDL(sample: ModSample, file: FileReader): void {
 	if(!file.canRead(8)) return;
 	const size = file.u32();
-	if(size < 4) return;
+	if(size < 4) {
+		file.skipBack(4);
+		return;
+	}
 	const bits = new BitReader(file.chunk(size).data);
 	const out = sample.data!, is16 = sample.is16Bit;
 	let dlt = 0;

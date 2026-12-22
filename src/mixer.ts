@@ -26,7 +26,7 @@ const chunkL = new Int32Array(D.MIXBUFFERSIZE);
 const chunkR = new Int32Array(D.MIXBUFFERSIZE);
 
 /** Reads `count` interpolated samples of one channel of the waveform and scales them to 16 bit. */
-function interpolate(
+export function interpolate(
 	out: Int32Array, count: number, mode: number, data: Int8Array | Int16Array, origin: number, stride: number,
 	position: bigint, increment: bigint,
 ): void {
@@ -237,6 +237,8 @@ export interface MixContext {
 	readonly Samples: readonly ModSample[];
 	readonly m_nSamples: number;
 	readonly m_nMixingFreq: number;
+	/** Set by mixChannel(): whether the channel was audible at the end of the chunk. */
+	channelMixed: boolean;
 	/** Amiga model for SRCMODE_AMIGA, one of AmigaFilter in paula.ts */
 	readonly emulateAmiga: number;
 }
@@ -376,6 +378,7 @@ class MixLoop {
  * Returns the offset to be faded out: [first, second] output channel.
  */
 export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array, count: number, doMix: boolean): readonly [number, number] | null {
+	ctx.channelMixed = false;
 	if(!chn.pCurrentSample && !chn.nLOfs && !chn.nROfs) return null;
 	let offset = 0;
 	const flushOffset = (remaining: number): [number, number] => {
@@ -410,6 +413,7 @@ export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array,
 			chn.position += chn.increment * BigInt(num);
 			chn.nROfs = chn.nLOfs = 0;
 			offset += num * 2;
+			ctx.channelMixed = false;
 		} else {
 			const last = offset + num * 2 - 2;
 			const first = buffer[last], second = buffer[last + 1];
@@ -417,6 +421,7 @@ export function mixChannel(ctx: MixContext, chn: ModChannel, buffer: Int32Array,
 			chn.nROfs = buffer[last] - first;
 			chn.nLOfs = buffer[last + 1] - second;
 			offset += num * 2;
+			ctx.channelMixed = true;
 		}
 		remaining -= num;
 		if(chn.nRampLength) {

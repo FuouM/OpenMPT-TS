@@ -3,17 +3,18 @@
 // BSD-3-Clause, see LICENSE.
 // TypeScript port of soundlib/Load_xm.cpp and soundlib/XMTools.cpp.
 
+import { decodeText } from '../charset.ts';
 import * as D from '../defs.ts';
 import { type InstrumentEnvelope, ModInstrument } from '../instrument.ts';
 import { ModCommand } from '../modcommand.ts';
 import type { SoundFile } from '../module.ts';
 import { ModSample } from '../sample.ts';
 import { clamp, FileReader, spacePadded, toInt8 } from '../util.ts';
-import { loadExtendedInstrumentProperties, loadExtendedSongProperties, readMessage, readNames, skipMixPlugins } from './extensions.ts';
+import { loadExtendedInstrumentProperties, loadExtendedSongProperties, loadMixPlugins, readMessage, readName } from './extensions.ts';
 import { convertModCommand } from './modtools.ts';
 import { encodedSize, readSample, type SampleFormat } from './sampleio.ts';
 import type { ModuleFactory } from './types.ts';
-import { majorMinor, openMPTVersion } from './versions.ts';
+import { formatVersion, openMPTVersion } from './versions.ts';
 
 /** What is known about the program that wrote the file. */
 type MadeWith = 'oldModPlug' | 'newModPlug' | 'bidiFlag' | 'openMPT' | 'confirmed' | 'ft2Generic' | 'ft2Clone' | 'playerPRO' | 'digiTrakker' | 'unmo3' | 'it2xm' | 'emptyOrders';
@@ -104,6 +105,104 @@ function convertEnvelope(env: InstrumentEnvelope, points: number[], numPoints: n
 	}
 }
 
+/** Determines which samples are used by the patterns. Index 0 stands for notes without a sample. */
+function findUsedSamples(snd: SoundFile): boolean[] {
+	const used = new Array<boolean>(snd.m_nSamples + 1).fill(false);
+	for(const pattern of snd.Patterns) {
+		if(!pattern) continue;
+		const lastInstr = new Uint8Array(pattern.numChannels), m = new ModCommand();
+		for(let row = 0; row < pattern.numRows; row++) {
+			for(let chn = 0; chn < pattern.numChannels; chn++) {
+				if(!pattern.get(row, chn, m).isNote()) continue;
+				const instr = m.instr || lastInstr[chn];
+				lastInstr[chn] = instr;
+				// If it is unknown which instrument this note belongs to, mark it used in any instruments.
+				const known = instr > 0 && instr <= snd.m_nInstruments;
+				for(let i = known ? instr : 1; i <= (known ? instr : snd.m_nInstruments); i++) {
+					const smp = snd.Instruments[i]?.Keyboard[m.note - D.NOTE_MIN];
+					if(smp !== undefined && smp <= snd.m_nSamples) used[smp] = true;
+				}
+			}
+		}
+	}
+	return used;
+}
+
+/** Allocates samples for an instrument. If there are too many, empty and unused slots are recycled. */
+function allocateSamples(snd: SoundFile, numSamples: number): number[] {
+	const slots: number[] = [];
+	const unassign = (unused: (smp: number) => boolean): void => {
+		for(let i = 1; i <= snd.m_nInstruments; i++) {
+			const map = snd.Instruments[i]?.Keyboard;
+			map?.forEach((smp, note) => { if(unused(smp)) map[note] = 0; });
+		}
+	};
+	for(let i = 0; i < Math.min(numSamples, 32); i++) {
+		let slot = snd.m_nSamples + 1;
+		if(slot >= D.MAX_SAMPLES) {
+			// If too many sample slots are needed, try to fill some empty slots first.
+			for(let j = 1; j <= snd.m_nSamples; j++) {
+				if(snd.Samples[j].HasSampleData() || slots.includes(j)) continue;
+				slot = j;
+				unassign(smp => smp === j);
+				break;
+			}
+		}
+		if(slot >= D.MAX_SAMPLES) {
+			// Still couldn't find any empty sample slots, so look out for existing but unused samples.
+			const used = findUsedSamples(snd);
+			const isUnused = (smp: number): boolean => smp >= 1 && smp < used.length && !used[smp];
+			if(!snd.Samples.some((smp, j) => isUnused(j) && smp.HasSampleData())) break;
+			for(let j = 1; j < used.length; j++) {
+				const smp = snd.Samples[j];
+				if(used[j]) continue;
+				smp.name = '';
+				if(!smp.HasSampleData()) continue;
+				smp.data = null;
+				smp.nLength = 0;
+				smp.setFlag(D.CHN_16BIT | D.CHN_STEREO, false);
+			}
+			unassign(isUnused);
+			slot = used.indexOf(false, 1);
+		}
+		slots.push(slot);
+		if(slot > snd.m_nSamples) snd.setNumSamples(slot);
+	}
+	return slots;
+}
+
+let oggCRCTable: Uint32Array | null = null;
+function oggCRC(data: Uint8Array): number {
+	oggCRCTable ??= Uint32Array.from({ length: 256 }, (_, i) => {
+		let v = i << 24;
+		for(let bit = 0; bit < 8; bit++) v = v & 0x80000000 ? (v << 1) ^ 0x04C11DB7 : v << 1;
+		return v;
+	});
+	let crc = 0;
+	for(const b of data) crc = (crc << 8) ^ oggCRCTable[(crc >>> 24) ^ b];
+	return crc >>> 0;
+}
+
+/**
+ * Whether the data consists of nothing but valid Ogg pages. In order to avoid mistaking PCM data for Ogg Vorbis,
+ * all checksums must be correct and there must not be a single other byte.
+ */
+function isOggStream(file: FileReader): boolean {
+	if(!file.canRead(4)) return false;
+	while(file.bytesLeft) {
+		const start = file.position;
+		if(!file.magic('OggS') || !file.canRead(23)) return false;
+		file.skip(18);
+		const checksum = file.u32(), numSegments = file.u8();
+		if(!file.canRead(numSegments)) return false;
+		if(!file.skip(file.bytes(numSegments).reduce((a, b) => a + b, 0))) return false;
+		const page = file.data.slice(start, file.position);
+		page.fill(0, 22, 26);
+		if(oggCRC(page) !== checksum) return false;
+	}
+	return true;
+}
+
 export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | null {
 	const file = new FileReader(data);
 	if(!file.canRead(80) || !file.magic('Extended Module: ')) return null;
@@ -142,7 +241,7 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		made.add('oldModPlug');
 	} else {
 		made.add('confirmed');
-		tracker = spacePadded(trackerName);
+		tracker = decodeText(spacePadded(trackerName), 'cp437');
 		if(trackerName.startsWith('OpenMPT ')) {
 			made = new Set(['openMPT', 'confirmed', 'emptyOrders']);
 		} else if(trackerName.startsWith('MilkyTracker')) {
@@ -174,7 +273,7 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	snd.m_nMaxPeriod = 31999;
 	snd.Order.restartPos = restartPos;
 	snd.m_nInstruments = Math.min(numInstruments, D.MAX_INSTRUMENTS - 1);
-	if(speed) snd.Order.defaultSpeed = speed;
+	if(speed) snd.Order.setDefaultSpeed(speed);
 	if(tempo) snd.Order.setDefaultTempoInt(clamp(tempo, snd.specs.tempoMin, snd.specs.tempoMax));
 	snd.m_SongFlags = (flags & 0x01 ? D.SONG_LINEARSLIDES : 0) | (flags & 0x1000 ? D.SONG_EXFILTERRANGE : 0);
 	if((flags & 0x1000) && madeWith('newModPlug')) made = new Set(['ft2Clone', 'newModPlug', 'confirmed', 'emptyOrders']);
@@ -193,7 +292,7 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 
 	let sampleFormats: SampleFormat[] = [];
 	let sampleReserved = 0, lastInstrType = -1, lastSampleReserved = -1, lastSampleHeaderSize = -1;
-	let anyADPCM = false, instrumentWithSamples = false;
+	let anyADPCM = false, instrumentWithSamples = false, isOXM = false;
 	for(let index = 1; index <= snd.m_nInstruments; index++) {
 		const ins = (snd.Instruments[index] = new ModInstrument());
 		if(!file.canRead(4)) continue;
@@ -270,17 +369,16 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		}
 
 		// Read sample headers
-		const firstSample = snd.m_nSamples + 1;
-		const numSlots = Math.min(numSamples, 32, D.MAX_SAMPLES - firstSample);
-		snd.setNumSamples(snd.m_nSamples + numSlots);
+		const slots = allocateSamples(snd, numSamples);
 		// Update sample assignment map
-		for(let k = 12; k < 108; k++) if(ins.Keyboard[k] < numSlots) ins.Keyboard[k] += firstSample;
+		for(let k = 12; k < 108; k++) ins.Keyboard[k] = slots[ins.Keyboard[k]] ?? ins.Keyboard[k];
 
 		if(version >= 0x0104) sampleFormats = [];
 		const sampleSizes: number[] = [];
 		for(let s = 0; s < numSamples; s++) {
-			const length = file.u32(), loopStart = file.u32(), loopLength = file.u32(), vol = file.u8(), finetune = file.i8(),
-				smpFlags = file.u8(), pan = file.u8(), relnote = file.i8(), reserved = file.u8(), smpName = file.str(22);
+			const sh = file.struct(40);
+			const length = sh.u32(), loopStart = sh.u32(), loopLength = sh.u32(), vol = sh.u8(), finetune = sh.i8(),
+				smpFlags = sh.u8(), pan = sh.u8(), relnote = sh.i8(), reserved = sh.u8(), smpName = sh.str(22);
 			const is16 = (smpFlags & 0x10) !== 0, stereo = (smpFlags & 0x20) !== 0;
 			const adpcm = reserved === 0xAD && !is16 && !stereo;
 			sampleFormats.push(adpcm ? { bits: 8, stereo: false, encoding: 'adpcm' } : { bits: is16 ? 16 : 8, stereo, encoding: 'delta' });
@@ -291,9 +389,9 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 			if(lastSampleReserved === -1) lastSampleReserved = reserved;
 			else if(lastSampleReserved !== reserved) notMadeWith('playerPRO');
 			if(pan !== 128 || ((finetune & 0x0F) && finetune !== 127)) notMadeWith('playerPRO');
-			if(s >= numSlots) continue;
+			if(s >= slots.length) continue;
 
-			const smp = (snd.Samples[firstSample + s] = new ModSample(D.MOD_TYPE_XM));
+			const smp = (snd.Samples[slots[s]] = new ModSample(D.MOD_TYPE_XM));
 			smp.nVolume = Math.min(vol * 4, 256);
 			smp.nPan = pan;
 			smp.uFlags = D.CHN_PANNING;
@@ -322,11 +420,14 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		if(version >= 0x0104) {
 			for(let s = 0; s < numSamples; s++) {
 				const chunk = file.chunk(sampleFormats[s].encoding === 'adpcm' ? encodedSize(sampleFormats[s], sampleSizes[s]) : sampleSizes[s]);
-				if(s >= numSlots) continue;
-				if(chunk.length >= 8 && String.fromCharCode(...chunk.data.subarray(4, 8)) === 'OggS') {
-					throw new Error('Ogg Vorbis compressed samples (OXM) are not supported');
+				if(s >= slots.length) continue;
+				const smp = snd.Samples[slots[s]];
+				if(isOggStream(chunk.sub(4))) {
+					// OggMod: the size of the uncompressed sample is followed by a Vorbis stream.
+					isOXM = true;
+				} else {
+					readSample(smp, chunk, sampleFormats[s]);
 				}
-				readSample(snd.Samples[firstSample + s], chunk, sampleFormats[s]);
 			}
 		}
 	}
@@ -346,7 +447,7 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		notMadeWith('playerPRO');
 	};
 	if(file.magic('text')) {
-		snd.m_songMessage = readMessage(file, file.u32());
+		snd.m_songMessage = readMessage(file, file.u32(), 'cr');
 		confirm();
 	}
 	let hasMidiConfig = false;
@@ -357,16 +458,21 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		confirm();
 	}
 	if(file.magic('PNAM')) {
-		readNames(file, 32).forEach((n, i) => { const p = snd.Patterns[i]; if(p) p.name = n; });
+		const count = Math.min((file.u32() >>> 5) & 0xFFFF, numPatterns);
+		for(let i = 0; i < count; i++) {
+			const name = readName(file, D.MAX_PATTERNNAME), pattern = snd.Patterns[i];
+			if(pattern) pattern.name = name;
+		}
 		confirm();
 	}
 	if(file.magic('CNAM')) {
-		readNames(file, 20).slice(0, numChannels).forEach((n, i) => (snd.ChnSettings[i].szName = n));
+		const count = Math.min(Math.floor(file.u32() / D.MAX_CHANNELNAME) & 0xFFFF, numChannels);
+		for(let i = 0; i < count; i++) snd.ChnSettings[i].szName = readName(file, D.MAX_CHANNELNAME);
 		confirm();
 	}
 	if(file.canRead(8)) {
 		const pos = file.position;
-		skipMixPlugins(snd, file, true);
+		loadMixPlugins(snd, file);
 		if(file.position !== pos) confirm();
 	}
 
@@ -385,8 +491,8 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 	}
 	if(trackerName.startsWith('OpenMPT ')) {
 		// Hey, I know this tracker!
-		const parts = trackerName.slice(8).replace(/[^0-9A-Fa-f.].*$/s, '').split('.');
-		snd.m_dwLastSavedWithVersion = [0, 1, 2, 3].reduce((v, i) => v * 256 + (parseInt(parts[i] || '0', 16) & 0xFF), 0);
+		const parts = trackerName.slice(8).split('.');
+		snd.m_dwLastSavedWithVersion = [0, 1, 2, 3].reduce((v, i) => v * 256 + (parseInt(parts[i] ?? '', 16) & 0xFF), 0);
 		made = new Set(['openMPT', 'confirmed']);
 		snd.m_nMixLevels = snd.m_dwLastSavedWithVersion < 0x01220719 ? D.MixLevels.Compatible : D.MixLevels.CompatibleFT2;
 	}
@@ -421,8 +527,16 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		if(!snd.isPattern(0xFE)) snd.removePatternFromOrder(0xFE);
 		if(!snd.isPattern(0xFF)) snd.Order.replace(0xFF, D.PATTERNINDEX_INVALID);
 	}
-	snd.formatType = 'xm';
-	snd.formatName = `FastTracker 2 v${majorMinor(version)}`;
+	const formatName = `FastTracker 2 v${formatVersion(version)}`;
+	if(isOXM) {
+		snd.formatType = 'oxm';
+		snd.formatName = 'OggMod FastTracker 2';
+		snd.originalFormatType = 'xm';
+		snd.originalFormatName = formatName;
+	} else {
+		snd.formatType = 'xm';
+		snd.formatName = formatName;
+	}
 	snd.trackerName = tracker + (anyADPCM ? ' (ADPCM packed)' : '');
 	snd.charset = snd.m_dwLastSavedWithVersion || isMadTracker ? 'windows-1252' : 'cp437';
 	return snd;

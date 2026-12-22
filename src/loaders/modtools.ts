@@ -11,6 +11,14 @@ import type { SoundFile } from '../module.ts';
 import { ProTrackerPeriodTable } from '../tables.ts';
 import { type FileReader, spacePadded } from '../util.ts';
 
+/** Sets up the hard left / right / right / left panning of the Amiga, which is softened a bit. */
+export function setupMODPanning(snd: SoundFile): void {
+	snd.ChnSettings.forEach((chn, i) => {
+		chn.dwFlags &= ~D.CHN_SURROUND;
+		chn.nPan = (i & 3) === 1 || (i & 3) === 2 ? 0xC0 : 0x40;
+	});
+}
+
 /** Suggested thresholds for rejecting files based on the sum of {@link invalidByteScore}. The fragile one is for files without reliable magic bytes. */
 export const INVALID_BYTE_THRESHOLD = 40, INVALID_BYTE_FRAGILE_THRESHOLD = 1;
 
@@ -66,7 +74,7 @@ export function decodeMODPatternEntry(data: Uint8Array, m: ModCommand): void {
 
 /** Reads note and instrument of a pattern entry and returns the effect, to be converted by the caller. */
 export function readMODPatternEntry(file: FileReader, m: ModCommand): [command: number, param: number] {
-	const data = file.bytes(4);
+	const data = file.exact(4);
 	decodeMODPatternEntry(data, m);
 	return [data[2] & 0x0F, data[3]];
 }
