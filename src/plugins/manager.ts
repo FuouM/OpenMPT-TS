@@ -14,6 +14,7 @@ import { Gargle } from './gargle.ts';
 import { I3DL2Reverb } from './i3dl2reverb.ts';
 import { LFOPlugin } from './lfo.ts';
 import { ParamEq } from './parameq.ts';
+import { PLUGIN_PARAMETERS, type PluginParameterInfo } from './parameters.ts';
 import type { MixPlugin, PluginHost } from './plugin.ts';
 import { SymMODEcho } from './symmodecho.ts';
 import { WavesReverb } from './wavesreverb.ts';
@@ -22,14 +23,16 @@ const magic = (s: string): number => (s.charCodeAt(0) | (s.charCodeAt(1) << 8) |
 /** Type of the DirectX Media Objects effects */
 const DMO_MAGIC = 0x44584D4F; // 'DXMO'
 
-interface PluginType {
+export interface PluginType {
+	/** Library name, which is stored in the slot */
 	readonly name: string;
 	readonly id1: number;
 	readonly id2: number;
 	readonly create: (host: PluginHost, slot: MixPluginSlot, index: number) => MixPlugin;
 }
 
-const PLUGINS: readonly PluginType[] = [
+/** All plugins that are available */
+export const PLUGINS: readonly PluginType[] = [
 	{ name: 'Chorus', id1: DMO_MAGIC, id2: 0xEFE6629C, create: (...args) => new Chorus(...args) },
 	{ name: 'Compressor', id1: DMO_MAGIC, id2: 0xEF011F79, create: (...args) => new Compressor(...args) },
 	{ name: 'Distortion', id1: DMO_MAGIC, id2: 0xEF114C90, create: (...args) => new Distortion(...args) },
@@ -46,13 +49,20 @@ const PLUGINS: readonly PluginType[] = [
 	{ name: 'SymMOD Echo', id1: magic('SymM'), id2: magic('Echo'), create: (...args) => new SymMODEcho(...args) },
 ];
 
-/** Creates the plugin of a slot with the parameters stored there, or returns null if it is not known. */
-export function createPlugin(host: PluginHost, slot: MixPluginSlot, index: number): MixPlugin | null {
+/** Finds the type of the plugin in a slot, or returns null if it is not known. */
+export function findPluginType(slot: Pick<MixPluginSlot, 'pluginId1' | 'pluginId2' | 'shellPluginId' | 'libraryName'>): PluginType | null {
 	const lowerCase = (s: string): string => s.replace(/[A-Z]/g, c => c.toLowerCase());
 	const libraryName = lowerCase(slot.libraryName);
 	const matchesName = (type: PluginType): boolean => lowerCase(type.name) === libraryName;
 	const matchesId = (type: PluginType): boolean => type.id1 === slot.pluginId1 >>> 0 && type.id2 === slot.pluginId2 >>> 0 && slot.shellPluginId === 0;
-	const type = PLUGINS.find(t => matchesId(t) && matchesName(t)) ?? PLUGINS.find(matchesId) ?? PLUGINS.find(matchesName);
+	return PLUGINS.find(t => matchesId(t) && matchesName(t)) ?? PLUGINS.find(matchesId) ?? PLUGINS.find(matchesName) ?? null;
+}
+/** Names and units of the parameters of a plugin */
+export const pluginParameters = (type: PluginType): readonly PluginParameterInfo[] => PLUGIN_PARAMETERS[type.name.replace(' (Legacy)', '')];
+
+/** Creates the plugin of a slot with the parameters stored there, or returns null if it is not known. */
+export function createPlugin(host: PluginHost, slot: MixPluginSlot, index: number): MixPlugin | null {
+	const type = findPluginType(slot);
 	if(!type) return null;
 	// If only one of ID and name matched, make sure that both are up to date.
 	slot.pluginId1 = type.id1;

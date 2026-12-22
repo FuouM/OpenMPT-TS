@@ -15,6 +15,8 @@ for(const [file, formats] of Object.entries(converted)) {
 		test(`${file} to ${format}`, () => {
 			const snd = new Module(fixture(file)).soundFile;
 			snd.m_fileHistory = [];
+			// Only the tracker keeps the colours of channels, and the hashes were created with the library.
+			for(const chn of snd.ChnSettings) delete chn.color;
 			convertModule(snd, format);
 			assert.equal(saveFormat(snd), format);
 			assert.equal(createHash('sha256').update(saveModule(snd)).digest('hex'), formats[format]);

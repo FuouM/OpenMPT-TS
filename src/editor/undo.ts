@@ -340,7 +340,7 @@ function restore(snd: SoundFile, part: Part, state: Snapshot): void {
 		snd.SetMixLevels(snd.m_nMixLevels);
 		const pluginsChanged = plugins.length !== snd.m_MixPlugins.length || plugins.some((p, i) => !samePlugin(p, snd.m_MixPlugins[i]));
 		snd.m_MixPlugins.splice(0, snd.m_MixPlugins.length, ...plugins.map(plug => plug && clonePlugin(plug)));
-		if(pluginsChanged) snd['createPlugins']();
+		if(pluginsChanged) snd.createPlugins();
 		snd.m_tunings.tunings.splice(0, snd.m_tunings.tunings.length, ...(tunings as typeof snd.m_tunings.tunings));
 		assignFields(snd.m_MidiCfg, macros);
 	}

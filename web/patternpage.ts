@@ -5,19 +5,21 @@
 import * as D from '../src/defs.ts';
 import {
 	clipboard, describeEffect, describeVolumeCommand, effectName, effectParamToSlider, effectSliderRange, effectsOf, findEffect, findReplace, fitEffectParam, instrumentNoteName,
-	isPcEvent, pattern as ops, pcParam, pcValue, sliderToEffectParam, sliderToVolumeParam, VOLUME_COMMANDS, volumeCommandName, volumeParamToSlider, volumeSliderMax,
+	isPcEvent, MAX_CHORD_NOTES, noteInOctave, pattern as ops, pcParam, pcValue, sliderToEffectParam, sliderToVolumeParam, splitNote, VOLUME_COMMANDS, volumeCommandName, volumeParamToSlider, volumeSliderMax,
 } from '../src/editor/index.ts';
 import { ModCommand } from '../src/modcommand.ts';
 import { clamp } from '../src/util.ts';
 import { affects, type App } from './app.ts';
 import type { PlayPosition } from './audio.ts';
 import type { Command, Commands } from './commands.ts';
-import { attempt, button, type Control, formDialog, h, iconButton, type MenuItem, newMergeKey, numberControl, selectControl, showMenu, toast } from './dom.ts';
+import { attempt, button, colorToCss, type Control, cssToColor, dialog, formDialog, h, iconButton, type MenuItem, newId, newMergeKey, numberControl, selectControl, showMenu, toast } from './dom.ts';
 import { OrderList } from './orderlist.ts';
 import { amplifyDialog, findDialog, findNext, goToDialog, paramText, patternPropertiesDialog, type Search, transposeDialog } from './patterndialogs.ts';
 import { PatternView } from './patternview.ts';
+import { swingDialog } from './songdialogs.ts';
 
 const { Column } = ops;
+const SPECIAL_NOTES: Readonly<Record<string, number>> = { 'note.off': D.NOTE_KEYOFF, 'note.fade': D.NOTE_FADE, 'note.cut': D.NOTE_NOTECUT, 'note.pcs': D.NOTE_PCS, 'note.pc': D.NOTE_PC };
 
 export class PatternPage {
 	readonly el: HTMLElement;
@@ -135,7 +137,8 @@ export class PatternPage {
 		const m = pattern.get(cursor.row, cursor.channel), where = `Row ${cursor.row}, channel ${cursor.channel + 1}`;
 		if(isPcEvent(m)) {
 			const name = app.text(snd.m_MixPlugins[m.instr - 1]?.name ?? '');
-			return `${where}: Plugin ${m.instr}${name ? ` (${name})` : ''}, parameter ${pcParam(m)} = ${pcValue(m)}`;
+			const param = snd.m_plugins[m.instr - 1]?.getParameterName(pcParam(m));
+			return `${where}: Plugin ${m.instr}${name ? ` (${name})` : ''}, parameter ${pcParam(m)}${param ? ` (${param})` : ''} = ${pcValue(m)}`;
 		}
 		switch(cursor.column) {
 		case Column.Note: return m.note ? `${where}: ${m.isNote() ? `Note ${instrumentNoteName(snd, m.note, m.instr, app.settings.noteNames)}` : { [D.NOTE_KEYOFF]: 'Note off', [D.NOTE_NOTECUT]: 'Note cut', [D.NOTE_FADE]: 'Note fade' }[m.note] ?? ''}` : where;
@@ -218,20 +221,46 @@ export class PatternPage {
 		if(!this.isLive && app.settings.step) this.moveRows(app.settings.step, false);
 	}
 
-	enterNote(id: string, note: number, volume?: number): void {
-		const { app } = this, { settings, cursor } = app;
+	enterNote(id: string, key: number, velocity?: number): void {
+		const { app } = this, { settings, cursor } = app, { note, instr, volume } = splitNote(app.doc, settings.split, key, app.instrument, velocity);
 		const inRange = clamp(note, app.doc.specs.noteMin, app.doc.specs.noteMax);
 		if(settings.previewNotes || !settings.record) {
-			app.press(id, inRange, { instr: app.instrument || app.entry.activeInstrument(app.cell), channel: cursor.channel, volume: volume === undefined ? undefined : volume * 4 });
+			app.press(id, inRange, { instr: instr || app.entry.activeInstrument(app.cell), channel: cursor.channel, volume: volume === undefined ? undefined : volume * 4 });
 		}
 		if(!settings.record) return;
-		const pos = this.isLive ? app.playback.position() : null;
-		const cell = pos ? { pattern: pos.pattern, row: Math.min(pos.row, app.snd.Patterns[pos.pattern]!.numRows - 1), channel: cursor.channel } : app.cell;
-		app.entry.note(cell, note, { instr: app.instrument, volume, tick: pos && settings.recordDelay ? pos.tick : 0, ticksPerRow: pos?.ticksPerRow });
+		const { cell, pos } = this.entryPosition();
+		app.entry.note(cell, note, { instr, volume, tick: pos && settings.recordDelay ? pos.tick : 0, ticksPerRow: pos?.ticksPerRow });
 		if(pos) this.recorded.set(id, cursor.channel);
 		else this.step();
 	}
+	/** Position where notes are entered, and that of the playback while recording */
+	private entryPosition(): { cell: App['cell']; pos: PlayPosition | null } {
+		const { app } = this, pos = this.isLive ? app.playback.position() : null;
+		return { pos, cell: pos ? { pattern: pos.pattern, row: Math.min(pos.row, app.snd.Patterns[pos.pattern]!.numRows - 1), channel: app.cursor.channel } : app.cell };
+	}
+	/** First note of the last chord, for chords that are relative to it */
+	private lastChord = 0;
+	/** Enters the chord of a note key in the channels to the right of the cursor. */
+	enterChord(id: string, index: number): void {
+		const { app } = this, { settings, entry, doc } = app, { cell, pos } = this.entryPosition(), key = noteInOctave(doc, index, settings.octave, app.instrument);
+		const existing = doc.getPattern(cell.pattern).get(cell.row, cell.channel), { instr } = splitNote(doc, settings.split, key, app.instrument);
+		const notes = entry.chordNotes(settings.chords[index], key, existing.isNote() ? existing.note : this.lastChord, noteInOctave(doc, 0, settings.octave, app.instrument));
+		if(!notes.length) return;
+		this.lastChord = notes[0];
+		if(settings.previewNotes || !settings.record) {
+			notes.forEach((note, i) => app.press(`${id}/${i}`, note, { instr: instr || entry.activeInstrument(cell), channel: cell.channel }));
+		}
+		if(!settings.record) return;
+		entry.chord(cell, notes, instr);
+		if(!pos) return this.step();
+		notes.forEach((_, i) => { if(cell.channel + i < app.snd.GetNumChannels()) this.recorded.set(`${id}/${i}`, cell.channel + i); });
+	}
+	/** Ends a note or chord. */
 	releaseNote(id: string): void {
+		this.release(id);
+		for(let i = 0; i <= MAX_CHORD_NOTES; i++) this.release(`${id}/${i}`);
+	}
+	private release(id: string): void {
 		const { app } = this, channel = this.recorded.get(id);
 		app.release(id);
 		this.recorded.delete(id);
@@ -248,13 +277,13 @@ export class PatternPage {
 		const { app } = this, { cursor, settings } = app;
 		if(e.ctrlKey || e.altKey || e.metaKey || !this.view.scroller.contains(document.activeElement)) return false;
 		if(cursor.column === Column.Note) {
-			const special = { Backquote: [D.NOTE_NOTECUT], IntlBackslash: [D.NOTE_NOTECUT], Equal: [D.NOTE_KEYOFF, D.NOTE_FADE], Minus: [D.NOTE_PCS, D.NOTE_PC] }[e.code]?.[e.shiftKey ? 1 : 0];
-			const note = e.shiftKey ? 0 : app.noteOfKey(e.code);
-			if(!note && !special && !/^\d$/.test(e.key)) return false;
+			const special = SPECIAL_NOTES[app.noteCommand(e) ?? ''], index = app.noteIndex(e.code, e.shiftKey), chord = e.shiftKey && index < 0 && !special ? app.noteIndex(e.code) : -1;
+			if(index < 0 && chord < 0 && !special && !/^\d$/.test(e.key)) return false;
 			e.preventDefault();
 			if(e.repeat) return true;
 			attempt(() => {
-				if(note) this.enterNote(e.code, note);
+				if(index >= 0) this.enterNote(e.code, noteInOctave(app.doc, index, settings.octave, app.instrument));
+				else if(chord >= 0) this.enterChord(e.code, chord);
 				else if(special) this.enterSpecial(special);
 				else if(settings.record && app.entry.type(app.cell, cursor.column, e.key)) this.step();
 			});
@@ -433,12 +462,13 @@ export class PatternPage {
 		add(change, 'pat.shrink', 'Shrink Pattern', 'Ctrl+Alt+D', () => ops.shrinkPattern(app.doc, app.pattern));
 		add(change, 'pat.split', 'Split Pattern at Cursor', '', () => { ops.splitPattern(app.doc, app.pattern, app.cursor.row); });
 		add(change, 'pat.properties', 'Pattern Properties…', 'Alt+Shift+P', () => patternPropertiesDialog(app));
+		add(change, 'pat.swing', 'Tempo Swing of Pattern…', '', () => swingDialog(app, app.pattern), { enabled: () => app.snd.m_nType === D.MOD_TYPE_MPT });
 		add(change, 'pat.duplicate', 'Duplicate Pattern', 'Ctrl+D', () => this.orders.duplicate());
 		add(change, 'pat.new', 'New Pattern', '', () => this.orders.insertNewPattern());
 
-		add(channel, 'pat.mute', 'Mute Channel', 'F10', () => app.mute(app.cursor.channel, !app.doc.isChannelMuted(app.cursor.channel)));
-		add(channel, 'pat.solo', 'Solo Channel', 'Ctrl+F10', () => app.solo(app.cursor.channel));
-		add(channel, 'pat.unmute', 'Unmute All Channels', 'Ctrl+Alt+F10', () => app.snd.ChnSettings.forEach((_, i) => { if(app.doc.isChannelMuted(i)) app.mute(i, false); }));
+		add(channel, 'pat.mute', 'Mute Channel', 'F10', () => app.doc.muteChannel(app.cursor.channel, !app.doc.isChannelMuted(app.cursor.channel)));
+		add(channel, 'pat.solo', 'Solo Channel', 'Ctrl+F10', () => app.doc.soloChannel(app.cursor.channel));
+		add(channel, 'pat.unmute', 'Unmute All Channels', 'Ctrl+Alt+F10', () => app.doc.muteChannels(() => false));
 		add(channel, 'pat.menu', 'Context Menu', ['Shift+F10', 'ContextMenu'], () => {
 			const rect = view.el.getBoundingClientRect();
 			showMenu(this.menu(), { x: rect.left + 80, y: rect.top + 80 });
@@ -473,18 +503,19 @@ export class PatternPage {
 		return [...cut, ...this.commands.menu(
 			'pat.pasteMix', 'pat.pasteFlood', 'pat.pastePush', 'pat.clear', '-', 'pat.transposeUp', 'pat.transposeDown', 'pat.octaveUp', 'pat.octaveDown', 'pat.transpose', '-',
 			'pat.amplify', 'pat.setInstrument', 'pat.interpolateNote', 'pat.interpolateInstrument', 'pat.interpolateVolume', 'pat.interpolateEffect', 'pat.growSelection', 'pat.shrinkSelection', '-',
-			'pat.insertRow', 'pat.deleteRow', 'pat.insertWholeRow', 'pat.deleteWholeRow', '-', 'pat.split', 'pat.expand', 'pat.shrink', 'pat.properties')];
+			'pat.insertRow', 'pat.deleteRow', 'pat.insertWholeRow', 'pat.deleteWholeRow', '-', 'pat.split', 'pat.expand', 'pat.shrink', 'pat.properties', 'pat.swing')];
 	}
 
 	private channelMenu(channel: number): MenuItem[] {
 		const { app } = this, { doc, snd } = app, count = snd.GetNumChannels(), { channelsMin, channelsMax } = doc.specs;
 		const run = (fn: () => void) => () => { attempt(fn); };
 		return [
-			{ label: 'Mute', checked: doc.isChannelMuted(channel), run: () => app.mute(channel, !doc.isChannelMuted(channel)) },
-			{ label: 'Solo', hint: 'Ctrl+click', run: () => app.solo(channel) },
+			{ label: 'Mute', checked: doc.isChannelMuted(channel), run: () => app.doc.muteChannel(channel, !doc.isChannelMuted(channel)) },
+			{ label: 'Solo', hint: 'Ctrl+click', run: () => app.doc.soloChannel(channel) },
 			{ label: 'Unmute All', run: () => this.commands.run('pat.unmute') },
 			'-',
 			{ label: 'Rename…', run: () => { void this.renameChannel(channel); } },
+			{ label: 'Colour…', disabled: !doc.hasChannelColors, run: () => { void this.colorChannel(channel); } },
 			{ label: 'Channel Settings', run: () => app.show('general') },
 			{ label: 'Transpose Channel…', run: () => {
 				void formDialog('Transpose Channel', { amount: { label: 'Semitones', type: 'number', value: 1, min: -120, max: 120 } }, 'Transpose', { intro: `All notes of channel ${channel + 1} in the whole song are transposed.` })
@@ -498,6 +529,13 @@ export class PatternPage {
 			{ label: 'Move Right', disabled: channel === count - 1, run: run(() => doc.moveChannel(channel, channel + 1)) },
 			{ label: 'Remove Channel', disabled: count <= channelsMin, run: run(() => doc.removeChannels([channel])) },
 		];
+	}
+	private async colorChannel(channel: number): Promise<void> {
+		const { app } = this, { color } = app.snd.ChnSettings[channel], id = newId();
+		const input = h('input', { type: 'color', id, value: color === undefined ? '#4090c0' : colorToCss(color) });
+		const result = await dialog(`Channel ${channel + 1}`, [h('div', { class: 'form-row' }, h('label', { for: id }, 'Colour'), input)],
+			[...(color === undefined ? [] : [{ label: 'Remove', value: 'remove', kind: 'danger' as const }]), { label: 'Cancel', value: '' }, { label: 'Apply', value: 'apply', kind: 'primary' }]);
+		if(result) attempt(() => app.doc.setChannelProperties(channel, { color: result === 'apply' ? cssToColor(input.value) : null }));
 	}
 	private async renameChannel(channel: number): Promise<void> {
 		const { app } = this, v = await formDialog(`Channel ${channel + 1}`, { name: { label: 'Name', type: 'text', value: app.text(app.snd.ChnSettings[channel].szName) } }, 'Rename');

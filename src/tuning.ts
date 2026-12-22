@@ -162,6 +162,10 @@ export class Tuning {
 		else this.noteNames.delete(pos);
 	}
 
+	/** Creates an independent copy. */
+	clone(): Tuning {
+		return Object.assign(new Tuning(), this, { ratios: this.ratios.slice(), fineRatios: this.fineRatios.slice(), noteNames: new Map(this.noteNames) });
+	}
 	equals(other: Tuning): boolean {
 		return this.type === other.type && this.noteMin === other.noteMin && this.groupSize === other.groupSize
 			&& this.groupRatio === other.groupRatio && this.fineSteps === other.fineSteps

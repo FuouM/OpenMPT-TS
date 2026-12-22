@@ -324,6 +324,8 @@ export interface ModChannelSettings {
 	szName: string;
 	/** Plugin the channel is sent to, or 0. */
 	nMixPlugin: number;
+	/** Color for the display (0xBBGGRR); missing if none has been chosen */
+	color?: number;
 }
 export const defaultChannelSettings = (): ModChannelSettings => ({ dwFlags: 0, nPan: 128, nVolume: 64, szName: '', nMixPlugin: 0 });
 

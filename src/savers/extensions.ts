@@ -17,7 +17,7 @@ const PATTERN_NAME_SIZE = 32, CHANNEL_NAME_SIZE = 20;
 const IT_ENVELOPE_NODES = 25;
 
 /** All other chunk codes are stored in reverse. */
-const FORWARD_CODES: readonly string[] = ['DTFR', 'RSMP', 'CUES', 'SWNG', 'AUTH', 'PTTF'];
+const FORWARD_CODES: readonly string[] = ['DTFR', 'RSMP', 'CUES', 'SWNG', 'AUTH', 'PTTF', 'CCOL'];
 const code = (f: Writer, id: string): void => f.str(FORWARD_CODES.includes(id) ? id : [...id].reverse().join(''));
 
 /** Song message with the line endings that are used in files. */
@@ -210,5 +210,12 @@ export function writeSongExtensions(f: Writer, snd: SoundFile): void {
 		const artist = encodeText(snd.m_songArtist, 'utf-8').slice(0, 0xFFFF);
 		code(f, 'AUTH');
 		f.sizedStr(artist, 2);
+	}
+
+	const numColors = snd.ChnSettings.reduce((last, chn, i) => (chn.color === undefined ? last : i + 1), 0);
+	if(numColors) {
+		code(f, 'CCOL');
+		f.u16(numColors * 4);
+		for(const { color } of snd.ChnSettings.slice(0, numColors)) f.u32(color === undefined ? 0xFFFFFFFF : color & 0xFFFFFF);
 	}
 }

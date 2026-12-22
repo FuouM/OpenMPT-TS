@@ -4,7 +4,10 @@
 
 import { decodeText, encodeText } from '../src/charset.ts';
 import * as D from '../src/defs.ts';
-import { clipboard, KEYBOARD_LAYOUTS, type NoteNames, noteInOctave, type Part, pattern as patternOps, PatternEntry, SongDocument } from '../src/editor/index.ts';
+import {
+	type Chord, clipboard, defaultChords, defaultSplit, KEYBOARD_LAYOUTS, KeyBindings, noteCommands, type NoteNames, noteInOctave, noteKeyName, NOTES, parseChords, parseSplit, type Part,
+	pattern as patternOps, PatternEntry, SongDocument, type SplitKeyboard,
+} from '../src/editor/index.ts';
 import type { Interpolation, SoundFile } from '../src/index.ts';
 import { AdjustMode } from '../src/length.ts';
 import type { Pattern } from '../src/modcommand.ts';
@@ -41,11 +44,16 @@ export interface Settings {
 	midiVelocity: boolean;
 	/** Whether MIDI devices are used */
 	midi: boolean;
+	/** Changed keys of commands */
+	keys: Record<string, string[]>;
+	/** Chords of the note keys */
+	chords: Chord[];
+	split: SplitKeyboard;
 }
 const DEFAULT_SETTINGS: Settings = {
 	theme: 'auto', octave: 4, step: 1, record: true, follow: true, repeat: true, volume: 80, layout: 'rows', noteNames: 'sharp', hexVolume: false,
 	defaultVolume: false, continuousScroll: false, recordNoteOff: false, recordDelay: true, previewNotes: true, fontSize: 13, interpolation: 'sinc',
-	stereoSeparation: 100, sidebar: true, midiVelocity: true, midi: false,
+	stereoSeparation: 100, sidebar: true, midiVelocity: true, midi: false, keys: {}, chords: defaultChords(), split: defaultSplit(),
 };
 const SETTINGS_KEY = 'openmpt-ts-settings';
 const INTERPOLATION: Readonly<Record<Interpolation, number>> = {
@@ -56,7 +64,8 @@ function loadSettings(): Settings {
 	try {
 		const stored = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? '{}') as Partial<Settings>;
 		const valid = Object.entries(stored).filter(([k, v]) => typeof v === typeof DEFAULT_SETTINGS[k as keyof Settings]);
-		return { ...DEFAULT_SETTINGS, ...Object.fromEntries(valid) };
+		const settings = { ...DEFAULT_SETTINGS, ...Object.fromEntries(valid) };
+		return { ...settings, chords: parseChords(settings.chords), split: parseSplit(settings.split) };
 	} catch {
 		return { ...DEFAULT_SETTINGS };
 	}
@@ -87,6 +96,8 @@ export class App {
 	entry!: PatternEntry;
 	readonly playback = new Playback();
 	readonly settings: Settings = loadSettings();
+	/** Keys of all commands and notes */
+	readonly keys = new KeyBindings();
 	private readonly listeners = new Map<string, Set<Listener>>();
 
 	/** File name without extension */
@@ -111,14 +122,18 @@ export class App {
 		const { settings, playback } = this;
 		playback.volume = volumeToGain(settings.volume);
 		playback.repeat = settings.repeat;
+		this.keys.add(noteCommands(KEYBOARD_LAYOUTS[settings.layout]));
 		playback.onStateChange = () => this.emit('playback');
 	}
 
 	// ---------------------------------------------------------------- Events
 
-	on<K extends keyof Events>(event: K, listener: (...args: Events[K]) => void): void {
+	/** Returns a function that removes the listener. */
+	on<K extends keyof Events>(event: K, listener: (...args: Events[K]) => void): () => void {
 		if(!this.listeners.has(event)) this.listeners.set(event, new Set());
-		this.listeners.get(event)!.add(listener as unknown as Listener);
+		const all = this.listeners.get(event)!;
+		all.add(listener as unknown as Listener);
+		return () => { all.delete(listener as unknown as Listener); };
 	}
 	emit<K extends keyof Events>(event: K, ...args: Events[K]): void {
 		for(const listener of this.listeners.get(event) ?? []) (listener as (...args: Events[K]) => void)(...args);
@@ -131,6 +146,7 @@ export class App {
 		} catch { /* The settings are only valid for this session. */ }
 		if(settings.volume !== undefined) this.playback.volume = volumeToGain(settings.volume);
 		if(settings.repeat !== undefined) this.playback.repeat = settings.repeat;
+		if(settings.layout !== undefined) this.keys.add(noteCommands(KEYBOARD_LAYOUTS[settings.layout]));
 		this.applySettings();
 		this.emit('settings');
 	}
@@ -270,16 +286,6 @@ export class App {
 		return false;
 	}
 
-	/** Muting cannot be undone, but it is saved in some formats. */
-	mute(channel: number, mute: boolean): void {
-		this.doc.muteChannel(channel, mute);
-		this.emit('change', ['channels']);
-	}
-	solo(channel: number): void {
-		this.doc.soloChannel(channel);
-		this.emit('change', ['channels']);
-	}
-
 	// ---------------------------------------------------------------- Playback
 
 	/** Time at which a row is played for the first time */
@@ -301,9 +307,23 @@ export class App {
 		else this.play('song', this.order || this.cursor.row ? 'cursor' : 'start');
 	}
 
+	/** Uses the stored keys. This is only possible after all commands have been added. */
+	loadKeys(): void {
+		try {
+			this.keys.import({ format: 'openmpt-ts-keys', version: 1, keys: this.settings.keys });
+		} catch { /* The default keys are used. */ }
+		this.keys.onChange = () => this.set({ keys: this.keys.export().keys });
+	}
+	/** Command of a note key, such as `note.0` or `note.off` */
+	noteCommand(e: Pick<KeyboardEvent, 'code' | 'shiftKey'>): string | undefined { return this.keys.find(noteKeyName(e), NOTES); }
+	/** Number of a note key from the start of the current octave, or -1 */
+	noteIndex(code: string, shiftKey = false): number {
+		const match = /^note\.(\d+)$/.exec(this.noteCommand({ code, shiftKey }) ?? '');
+		return match ? Number(match[1]) : -1;
+	}
 	/** Note of a key on the computer keyboard, or 0 */
 	noteOfKey(code: string, instr = this.instrument): number {
-		const index = (KEYBOARD_LAYOUTS[this.settings.layout] as readonly string[]).indexOf(code);
+		const index = this.noteIndex(code);
 		return index < 0 ? 0 : noteInOctave(this.doc, index, this.settings.octave, instr);
 	}
 	/** Starts a preview note that ends with {@link release}. `id` identifies the key. */

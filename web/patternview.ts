@@ -8,7 +8,7 @@ import { ModCommand, type Pattern } from '../src/modcommand.ts';
 import { clamp } from '../src/util.ts';
 import type { App } from './app.ts';
 import type { PlayPosition } from './audio.ts';
-import { attempt, fitCanvas, h } from './dom.ts';
+import { colorToCss, attempt, fitCanvas, h } from './dom.ts';
 import { effectType, volumeType } from './effecttype.ts';
 
 const { Column } = ops;
@@ -152,8 +152,8 @@ export class PatternView {
 				el = h('button', {
 					type: 'button', class: 'channel', tabindex: '-1',
 					onclick: (e: MouseEvent) => {
-						if(e.ctrlKey || e.metaKey) app.solo(chn);
-						else app.mute(chn, !app.doc.isChannelMuted(chn));
+						if(e.ctrlKey || e.metaKey) app.doc.soloChannel(chn);
+						else app.doc.muteChannel(chn, !app.doc.isChannelMuted(chn));
 					},
 					oncontextmenu: (e: MouseEvent) => {
 						e.preventDefault();
@@ -163,7 +163,10 @@ export class PatternView {
 				headers.append(el);
 			}
 			const name = app.text(snd.ChnSettings[chn].szName), muted = app.doc.isChannelMuted(chn);
+			const { color } = snd.ChnSettings[chn];
 			el.style.width = `${width}px`;
+			el.style.setProperty('--channel-color', color === undefined ? '' : colorToCss(color));
+			el.classList.toggle('colored', color !== undefined);
 			el.lastElementChild!.textContent = name;
 			el.setAttribute('aria-pressed', String(!muted));
 			el.setAttribute('aria-label', `Channel ${chn + 1}${name ? `, ${name}` : ''}`);

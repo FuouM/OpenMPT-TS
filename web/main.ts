@@ -2,19 +2,24 @@
 // BSD-3-Clause, see LICENSE.
 // Main window: menus, playback controls and pages.
 
+import * as D from '../src/defs.ts';
 import { cleanupSong, CLEANUP_PRESETS, renderToSample, SongDocument } from '../src/editor/index.ts';
 import { AdjustMode } from '../src/length.ts';
 import { App, type PageId, type Settings, type Theme } from './app.ts';
 import { Autosave } from './autosave.ts';
-import { type Command, Commands, keyText } from './commands.ts';
-import { alertDialog, attempt, button, dialog, formDialog, h, iconButton, type MenuItem, showMenu, toast } from './dom.ts';
+import { chordDialog, splitDialog } from './chorddialog.ts';
+import { type Command, Commands } from './commands.ts';
+import { alertDialog, attempt, button, formDialog, h, iconButton, type MenuItem, showMenu, toast } from './dom.ts';
 import { Files, SONG_TYPES } from './files.ts';
+import { keyDialog, showKeys } from './keydialog.ts';
 import { MidiInput } from './midi.ts';
 import { PAGES } from './pages.ts';
 import { PatternPage } from './patternpage.ts';
 import { Sidebar } from './sidebar.ts';
+import { behaviourDialog, macroDialog, swingDialog } from './songdialogs.ts';
+import { tuningDialog } from './tuningdialog.ts';
 
-const app = new App(), commands = new Commands(), files = new Files(app), midi = new MidiInput();
+const app = new App(), commands = new Commands(app.keys), files = new Files(app), midi = new MidiInput();
 const pattern = new PatternPage(app, commands);
 const otherPages = PAGES.map(({ id, label, create }) => ({ id, label, page: create({ app, commands, files }) }));
 const pageList: readonly (readonly [PageId, string])[] = [['pattern', 'Patterns'], ...otherPages.map(p => [p.id, p.label] as const)];
@@ -66,10 +71,17 @@ for(const [id, label] of pageList) add('View', `view.${id}`, label, PAGE_KEYS[id
 add('View', 'view.sidebar', 'Song Contents', 'Alt+B', toggle('sidebar'), { checked: () => settings.sidebar });
 add('View', 'view.menu', 'Go to Menu Bar', 'Alt+M', () => menuBar.querySelector('button')?.focus());
 add('View', 'view.settings', 'Settings…', 'Ctrl+,', () => settingsDialog());
+add('View', 'view.keys', 'Change Keyboard Shortcuts…', '', () => keyDialog(app));
+add('Edit', 'edit.chords', 'Chord Editor…', '', () => chordDialog(app));
+add('Edit', 'edit.split', 'Split Keyboard…', 'Ctrl+E', () => splitDialog(app), { page: 'pattern' });
 add('View', 'view.zoomIn', 'Larger Pattern Font', '', () => app.set({ fontSize: Math.min(24, settings.fontSize + 1) }));
 add('View', 'view.zoomOut', 'Smaller Pattern Font', '', () => app.set({ fontSize: Math.max(9, settings.fontSize - 1) }));
 
 add('Song', 'song.convert', 'Convert to Another Format…', '', () => files.convert());
+add('Song', 'song.macros', 'Macros…', '', () => macroDialog(app));
+add('Song', 'song.tunings', 'Tunings…', '', () => tuningDialog(app), { enabled: () => app.snd.m_nType === D.MOD_TYPE_MPT });
+add('Song', 'song.swing', 'Tempo Swing…', '', () => swingDialog(app), { enabled: () => app.snd.m_nType === D.MOD_TYPE_MPT });
+add('Song', 'song.behaviour', 'Compatibility Settings…', '', () => behaviourDialog(app));
 add('Song', 'song.cleanup', 'Clean Up…', '', () => cleanup());
 add('Song', 'song.split', 'Split Subsongs', '', () => { if(!app.doc.splitSubsongs()) toast('The song has no hidden subsongs.'); }, { enabled: () => app.doc.specs.sequencesMax > 1 });
 add('Song', 'song.length', 'Song Length', '', () => alertDialog('Song Length', [h('ul', {}, ...app.snd.GetAllSubSongs().map((s, i) =>
@@ -81,13 +93,14 @@ add('Song', 'song.renderPattern', 'Render Pattern to Sample', '', () => {
 	app.show('samples');
 }, { enabled: () => app.snd.Order.at(app.order) === app.pattern });
 
-add('Help', 'help.keys', 'Keyboard Shortcuts', 'F1', () => showKeys());
+add('Help', 'help.keys', 'Keyboard Shortcuts', 'F1', () => showKeys(app));
 add('Help', 'help.about', 'About OpenMPT-TS', '', () => alertDialog('OpenMPT-TS', [
 	h('p', {}, 'A music tracker for the browser, based on a TypeScript port of OpenMPT.'),
 	h('p', {}, 'Your songs stay on this computer. Nothing is uploaded.'),
 	h('p', {}, 'Copyright © 2004–2026 OpenMPT Project Developers and Contributors, © 1997–2003 Olivier Lapicque. BSD-3-Clause license.'),
 ]));
 commands.add(COMMANDS);
+app.loadKeys();
 
 async function newSong(): Promise<void> {
 	const v = await formDialog('New Song', { type: { label: 'Type', type: 'select', value: 'mptm', options: SONG_TYPES } }, 'Create', { intro: 'MPTM supports all features. The other formats are for the original trackers and other players.' });
@@ -126,19 +139,6 @@ async function settingsDialog(): Promise<void> {
 	if(v) app.set({ ...v, fontSize: Math.round(v.fontSize) } as Partial<Settings>);
 }
 
-function showKeys(): void {
-	const groups = new Map<string, Command[]>();
-	for(const command of commands.all.values()) if(command.keys?.length) groups.set(command.group, [...groups.get(command.group) ?? [], command]);
-	const table = (name: string, rows: readonly (readonly [string, string])[]): HTMLElement =>
-		h('section', {}, h('h3', {}, name), h('table', {}, h('tbody', {}, ...rows.map(([keys, label]) => h('tr', {}, h('th', { scope: 'row' }, h('kbd', {}, keys)), h('td', {}, label))))));
-	void dialog('Keyboard Shortcuts', [h('div', { class: 'key-list', tabindex: '0' },
-		table('Notes', settings.layout === 'rows'
-			? [['Q W E … ]', 'C to B in the current octave'], ['A S D …', 'One octave higher'], ['Z X C …', 'Two octaves higher'], ['0–9', 'Octave of the note at the cursor'], ['=', 'Note off'], ['Shift+=', 'Note fade'], ['`', 'Note cut'], ['-', 'Smooth parameter control'], ['Shift+-', 'Parameter control']]
-			: [['Z S X …', 'Notes in the current octave'], ['Q 2 W …', 'One octave higher'], ['=', 'Note off'], ['Shift+=', 'Note fade'], ['`', 'Note cut']]),
-		...[...groups].map(([name, list]) => table(name, list.map(c => [c.keys!.map(keyText).join(', '), c.label] as const))))],
-	[{ label: 'Close', value: true, kind: 'primary' }], { wide: true });
-}
-
 // ---------------------------------------------------------------- Menu bar
 
 const MENUS: Readonly<Record<string, () => MenuItem[]>> = {
@@ -150,9 +150,9 @@ const MENUS: Readonly<Record<string, () => MenuItem[]>> = {
 		return [undo, redo, '-', ...(app.page === 'pattern' ? [...pattern.menu(), '-' as const, ...commands.menu('pat.selectAll', 'pat.selectChannel', 'pat.selectColumn', '-', 'pat.find', 'pat.findNext', 'pat.goto')]
 			: otherPages.find(p => p.id === app.page)?.page.menu?.() ?? [])];
 	},
-	View: () => commands.menu(...pageList.map(([id]) => `view.${id}`), '-', 'view.sidebar', 'view.zoomIn', 'view.zoomOut', '-', 'view.settings'),
+	View: () => commands.menu(...pageList.map(([id]) => `view.${id}`), '-', 'view.sidebar', 'view.zoomIn', 'view.zoomOut', '-', 'view.settings', 'view.keys', 'edit.chords', 'edit.split'),
 	Play: () => commands.menu('play.toggle', 'play.start', 'play.cursor', 'play.pattern', 'play.patternCursor', 'pat.playRow', 'play.stop', '-', 'play.repeat', 'play.follow', 'play.record', 'play.midi'),
-	Song: () => commands.menu('song.convert', 'song.cleanup', 'song.split', 'song.length', 'song.renderPattern'),
+	Song: () => commands.menu('song.macros', 'song.tunings', 'song.swing', 'song.behaviour', '-', 'song.convert', 'song.cleanup', 'song.split', 'song.renderPattern', '-', 'song.length'),
 	Help: () => commands.menu('help.keys', 'help.about'),
 };
 const menuBar = h('div', { class: 'menu-bar', role: 'menubar', 'aria-label': 'Menu' });
@@ -178,10 +178,18 @@ Object.keys(MENUS).forEach((name, i) => menuBar.append(h('button', {
 
 // ---------------------------------------------------------------- Playback controls
 
-const press = (id: string, icon: Parameters<typeof iconButton>[0], label: string): HTMLButtonElement => {
-	const key = COMMANDS[id].keys?.[0];
-	return iconButton(icon, key ? `${label} (${keyText(key)})` : label, () => commands.run(id));
-};
+/** Labels that contain the key of a command, which can change */
+const keyTitles: (() => void)[] = [];
+function setTitle(el: HTMLElement, id: string, label: string, isName = true): void {
+	el.title = commands.withHint(label, id);
+	if(isName) el.setAttribute('aria-label', el.title);
+}
+function keyTitle<E extends HTMLElement>(el: E, id: string, label: string, isName = true): E {
+	keyTitles.push(() => setTitle(el, id, label, isName));
+	setTitle(el, id, label, isName);
+	return el;
+}
+const press = (id: string, icon: Parameters<typeof iconButton>[0], label: string): HTMLButtonElement => keyTitle(iconButton(icon, label, () => commands.run(id)), id, label);
 const playButton = press('play.toggle', 'play', 'Play'), toggles = [
 	['repeat', press('play.repeat', 'repeat', 'Repeat the song')], ['follow', press('play.follow', 'follow', 'Follow the song')], ['record', press('play.record', 'record', 'Enter notes in the pattern')],
 ] as const;
@@ -194,15 +202,15 @@ const transport = h('div', { class: 'transport', role: 'toolbar', 'aria-label': 
 	h('div', { class: 'master' }, volume, h('div', { class: 'meter', 'aria-hidden': 'true' }, ...meter)));
 
 const title = h('span', { class: 'song-title' }), themeButton = iconButton('theme', 'Switch between dark and light colours', () => app.set({ theme: isDark() ? 'light' : 'dark' }));
-const sidebarButton = iconButton('menu', 'Song contents (Alt+B)', () => {
+const sidebarButton = keyTitle(iconButton('menu', 'Song contents', () => {
 	if(isNarrow.matches) document.body.classList.toggle('show-sidebar');
 	else commands.run('view.sidebar');
-});
+}), 'view.sidebar', 'Song contents');
 const header = h('header', {}, sidebarButton, h('span', { class: 'app-name' }, 'OpenMPT-TS'), menuBar, title,
 	button('Open', () => commands.run('file.open'), { class: 'open-button' }), themeButton);
 
-const tabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Pages' }, ...pageList.map(([id, label]) => h('button', {
-	type: 'button', role: 'tab', id: `tab-${id}`, title: `${label} (${PAGE_KEYS[id]})`, onclick: () => app.show(id),
+const tabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Pages' }, ...pageList.map(([id, label]) => keyTitle(h('button', {
+	type: 'button', role: 'tab', id: `tab-${id}`, onclick: () => app.show(id),
 	onkeydown: (e: KeyboardEvent) => {
 		const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key], index = pageList.findIndex(p => p[0] === id);
 		if(!step) return;
@@ -212,7 +220,7 @@ const tabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Pages' },
 		app.show(next);
 		document.getElementById(`tab-${next}`)!.focus();
 	},
-}, label)));
+}, label), `view.${id}`, label, false)));
 const pages = new Map<PageId, HTMLElement>([['pattern', pattern.el], ...otherPages.map(p => [p.id, p.page.el] as const)]);
 const main = h('main', {}, ...pages.values());
 const statusText = { format: h('span'), info: h('span'), load: h('span') };
@@ -310,12 +318,15 @@ app.on('change', () => {
 	updateLength();
 });
 app.on('file', updateTitle);
-app.on('settings', updateSettings);
+app.on('settings', () => {
+	updateSettings();
+	for(const update of keyTitles) update();
+	updatePlayButton();
+});
 app.onShow = updatePage;
+const updatePlayButton = (): void => setTitle(playButton, 'play.toggle', playback.isPlaying ? 'Stop' : 'Play');
 app.on('playback', () => {
-	const label = playback.isPlaying ? 'Stop (F5)' : 'Play (F5)';
-	playButton.title = label;
-	playButton.setAttribute('aria-label', label);
+	updatePlayButton();
 	playButton.classList.toggle('active', playback.isPlaying);
 });
 systemTheme.addEventListener('change', updateSettings);

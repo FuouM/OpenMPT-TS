@@ -3,17 +3,17 @@
 // Plugin slots, based on mptrack/View_gen.cpp and mptrack/AbstractVstEditor.cpp.
 
 import * as D from '../src/defs.ts';
-import { MixPluginSlot, PluginMixMode } from '../src/mixplugin.ts';
+import type { PluginProperties } from '../src/editor/index.ts';
+import { type MixPluginSlot, PluginMixMode } from '../src/mixplugin.ts';
+import { LFOPlugin } from '../src/plugins/lfo.ts';
+import { pluginParameters, PLUGINS } from '../src/plugins/manager.ts';
 import type { MixPlugin } from '../src/plugins/plugin.ts';
 import { clamp } from '../src/util.ts';
 import { affects, type App } from './app.ts';
 import { attempt, button, checkControl, type Control, group, h, type MenuItem, selectControl, sliderControl, textControl } from './dom.ts';
 import type { Files } from './files.ts';
 import type { Page, PageContext } from './pages.ts';
-import { describePlugin, pluginName, pluginOptions, PLUGINS } from './plugins.ts';
-
-/** Position of the target parameter in the data of an LFO */
-const LFO_TARGET = 24, LFO_SIZE = 33;
+import { parameterOptions, pluginLabel, pluginName, pluginOptions, pluginType } from './plugins.ts';
 
 export class PluginPage implements Page {
 	readonly el: HTMLElement;
@@ -79,36 +79,22 @@ export class PluginPage implements Page {
 	// ---------------------------------------------------------------- Changes
 
 	private setPlugin(index: number): void {
-		const { app, slot } = this, { snd, doc } = app, type = PLUGINS[index];
-		if(!type) return doc.removePlugins([slot]);
-		doc.edit(`Insert ${type.label}`, 'song', () => {
-			while(snd.m_MixPlugins.length <= slot) snd.m_MixPlugins.push(null);
-			const old = snd.m_MixPlugins[slot], plug = new MixPluginSlot();
-			// The routing remains the same.
-			Object.assign(plug, old ? { routingFlags: old.routingFlags, outputRouting: old.outputRouting, mixMode: old.mixMode, dryRatio: old.dryRatio } : {});
-			Object.assign(plug, { pluginId1: type.id1, pluginId2: type.id2, name: type.name, libraryName: type.name, gain: old?.gain || 10 });
-			snd.m_MixPlugins[slot] = plug;
-			snd['createPlugins']();
-			plug.pluginData = snd.m_plugins[slot]!.saveParameters();
-		});
+		const { doc } = this.app, type = PLUGINS[index];
+		if(type) doc.setPlugin(this.slot, type);
+		else doc.removePlugins([this.slot]);
 	}
-	private change(fn: (slot: MixPluginSlot, plugin: MixPlugin | null) => void, merge?: string): void {
-		this.app.doc.edit('Plugin Properties', 'song', () => {
-			fn(this.current!, this.plugin);
-			this.plugin?.recalculateGain();
-		}, { merge });
-	}
+	private change(props: Partial<PluginProperties>, merge?: string): void { this.app.doc.setPluginProperties(this.slot, props, { merge }); }
 
 	private build(): void {
-		const { app, current, slot } = this, description = describePlugin(current), isUsed = (): boolean => this.current?.isValid() ?? false;
+		const { app, current, slot } = this, type = pluginType(current), isUsed = (): boolean => this.current?.isValid() ?? false;
 		const flag = (label: string, key: 'isMasterEffect' | 'isBypassed' | 'isDryMix' | 'isExpandedMix', title = ''): Control =>
-			checkControl({ label, title, enabled: isUsed, get: () => this.current?.[key] ?? false, set: v => this.change(s => { s[key] = v; }) });
-		const type = group(`Slot ${slot + 1}`, [
+			checkControl({ label, title, enabled: isUsed, get: () => this.current?.[key] ?? false, set: v => this.change({ [key]: v }) });
+		const slotGroup = group(`Slot ${slot + 1}`, [
 			selectControl({
-				label: 'Plugin', get: () => String(PLUGINS.indexOf(describePlugin(this.current)!)), set: v => this.setPlugin(Number(v)),
-				options: () => [['-1', isUsed() && !describePlugin(this.current) ? `${pluginName(app, this.current)} (not available)` : 'None'], ...PLUGINS.map((p, i) => [String(i), p.label] as const)],
+				label: 'Plugin', get: () => String(PLUGINS.indexOf(pluginType(this.current)!)), set: v => this.setPlugin(Number(v)),
+				options: () => [['-1', isUsed() && !pluginType(this.current) ? `${pluginName(app, this.current)} (not available)` : 'None'], ...PLUGINS.map((p, i) => [String(i), pluginLabel(p)] as const)],
 			}),
-			textControl({ label: 'Name', enabled: isUsed, maxLength: () => 31, get: () => app.text(this.current?.name ?? ''), set: v => this.change(s => { s.name = app.encode(v); }) }),
+			textControl({ label: 'Name', enabled: isUsed, maxLength: () => 31, get: () => app.text(this.current?.name ?? ''), set: v => this.change({ name: app.encode(v) }) }),
 			h('div', { class: 'row' }, button('Remove', () => attempt(() => app.doc.removePlugins([slot])), { disabled: !isUsed() })),
 		]);
 		const users = { el: h('p', { style: 'color: var(--muted); margin: 8px 0 0' }), update: () => {
@@ -116,28 +102,26 @@ export class PluginPage implements Page {
 			const parts = [...(channels.length ? [`channel ${channels.join(', ')}`] : []), ...(instruments.length ? [`instrument ${instruments.join(', ')}`] : []), ...(this.current?.isMasterEffect ? ['the whole mix'] : [])];
 			users.el.textContent = !isUsed() ? '' : parts.length ? `Used by ${parts.join(' and ')}.` : 'Not used yet. Assign it to a channel (General page) or an instrument, or use it as a master effect.';
 		} };
-		this.controls = [type, group('Mixing', [
+		this.controls = [slotGroup, group('Mixing', [
 			flag('Master effect', 'isMasterEffect', 'The plugin processes the whole song'), flag('Bypass', 'isBypassed'), flag('Dry mix', 'isDryMix', 'The unprocessed signal is added'), flag('Expanded mix', 'isExpandedMix', 'The ratio is from −100% to 100%'),
-			sliderControl({ label: 'Dry / wet', min: 0, max: 100, enabled: isUsed, format: v => `${v}% wet`, get: () => Math.round((1 - (this.current?.dryRatio ?? 0)) * 100), set: (v, merge) => this.change((s, plugin) => { s.dryRatio = 1 - v / 100; plugin?.setDryRatio(s.dryRatio); }, merge) }),
-			sliderControl({ label: 'Gain', min: 1, max: 80, enabled: isUsed, format: v => `x ${(v / 10).toFixed(1)}`, get: () => this.current?.gain || 10, set: (v, merge) => this.change(s => { s.gain = v; }, merge) }),
-			selectControl({ label: 'Mix mode', enabled: isUsed, options: () => ['Default', 'Wet subtract', 'Dry subtract', 'Mix subtract', 'Middle subtract', 'Left / right balance', 'Instrument'].slice(0, PluginMixMode.NumMixModes).map((name, i) => [String(i), name] as const), get: () => String(this.current?.mixMode ?? 0), set: v => this.change(s => { s.mixMode = Number(v); }) }),
-			selectControl({ label: 'Output', enabled: isUsed, options: () => pluginOptions(app, 'Master output', slot + 1), get: () => String((this.current?.outputPlugin ?? -1) + 1), set: v => this.change(s => { s.outputPlugin = Number(v) ? Number(v) - 1 : null; }) }),
+			sliderControl({ label: 'Dry / wet', min: 0, max: 100, enabled: isUsed, format: v => `${v}% wet`, get: () => Math.round((1 - (this.current?.dryRatio ?? 0)) * 100), set: (v, merge) => this.change({ dryRatio: 1 - v / 100 }, merge) }),
+			sliderControl({ label: 'Gain', min: 1, max: 80, enabled: isUsed, format: v => `x ${(v / 10).toFixed(1)}`, get: () => this.current?.gain || 10, set: (v, merge) => this.change({ gain: v }, merge) }),
+			selectControl({ label: 'Mix mode', enabled: isUsed, options: () => ['Default', 'Wet subtract', 'Dry subtract', 'Mix subtract', 'Middle subtract', 'Left / right balance', 'Instrument'].slice(0, PluginMixMode.NumMixModes).map((name, i) => [String(i), name] as const), get: () => String(this.current?.mixMode ?? 0), set: v => this.change({ mixMode: Number(v) }) }),
+			selectControl({ label: 'Output', enabled: isUsed, options: () => pluginOptions(app, 'Master output', slot + 1), get: () => String((this.current?.outputPlugin ?? -1) + 1), set: v => this.change({ outputPlugin: Number(v) ? Number(v) - 1 : null }) }),
 			users,
 		])];
-		if(description && this.plugin) {
-			this.controls.push(group(`${description.label.replace(/ \(.*/, '')} Parameters`, [
-				...description.parameters.map((p, i) => {
+		if(type && this.plugin) {
+			this.controls.push(group(`${pluginLabel(type).replace(/ \(.*/, '')} Parameters`, [
+				...pluginParameters(type).map((p, i) => {
 					// Whole numbers, or thousandths
-					const max = p.steps ?? 1000, scale = p.steps === undefined ? 1000 : p.scale ?? p.steps, value = (): number => this.plugin?.getParameter(i) ?? 0;
+					const max = p.steps ?? 1000, scale = p.steps === undefined ? 1000 : p.scale ?? p.steps;
 					return sliderControl({
-						label: p.name, min: 0, max, format: () => p.format(value()), get: () => Math.round(value() * scale),
-						set: (v, merge) => this.change((s, plugin) => {
-							plugin?.setParameter(i, v / scale);
-							if(plugin) s.pluginData = plugin.saveParameters();
-						}, merge),
+						label: p.name, min: 0, max, get: () => Math.round((this.plugin?.getParameter(i) ?? 0) * scale),
+						format: () => (this.plugin ? `${this.plugin.getParameterDisplay(i)} ${this.plugin.getParameterLabel(i)}` : ''),
+						set: (v, merge) => app.doc.setPluginParameter(slot, i, v / scale, { merge }),
 					});
 				}),
-				...(description.name === 'LFO' ? [this.lfoTarget()] : []),
+				...(this.plugin instanceof LFOPlugin ? [this.lfoTarget()] : []),
 			]));
 		} else if(isUsed()) {
 			this.controls.push(group('Parameters', [h('p', {}, 'This plugin is not available in this version. Its settings are kept in the file, and its input is passed on unchanged.')]));
@@ -146,20 +130,11 @@ export class PluginPage implements Page {
 	}
 	/** Parameter of the output plugin that is controlled by an LFO */
 	private lfoTarget(): Control {
-		const { app } = this, read = (): number => {
-			const data = this.current!.pluginData;
-			return data.length >= LFO_SIZE ? new DataView(data.buffer, data.byteOffset).getInt32(LFO_TARGET, true) : -1;
-		};
-		const output = (): number => this.current?.outputPlugin ?? -1;
+		const { app } = this, output = (): number => this.current?.outputPlugin ?? -1;
 		return selectControl({
-			label: 'Controls', title: 'Choose another plugin as output first', enabled: () => output() >= 0, get: () => String(read()),
-			options: () => [['-1', output() < 0 ? 'No output plugin' : 'Nothing'], ...(describePlugin(app.snd.m_MixPlugins[output()])?.parameters ?? []).map((p, i) => [String(i), p.name] as const)],
-			set: v => this.change(s => {
-				const data = this.plugin!.saveParameters();
-				new DataView(data.buffer).setInt32(LFO_TARGET, Number(v), true);
-				s.pluginData = data;
-				app.snd['createPlugins']();
-			}),
+			label: 'Controls', title: 'Choose another plugin as output first', enabled: () => output() >= 0, get: () => String((this.plugin as LFOPlugin | null)?.targetParameter ?? -1),
+			options: () => [['-1', output() < 0 ? 'No output plugin' : 'Nothing'], ...parameterOptions(app, output())],
+			set: v => app.doc.setLfoTarget(this.slot, Number(v) < 0 ? null : Number(v)),
 		});
 	}
 	menu(): MenuItem[] { return [{ label: 'Remove Plugin', disabled: !this.current?.isValid(), run: () => { attempt(() => this.app.doc.removePlugins([this.slot])); } }]; }

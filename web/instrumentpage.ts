@@ -14,6 +14,7 @@ import { download, type Files } from './files.ts';
 import type { Page, PageContext } from './pages.ts';
 import { pluginOptions } from './plugins.ts';
 import { panText } from './samplepage.ts';
+import { tuningDialog } from './tuningdialog.ts';
 
 /** Notes in the note map */
 const NUM_NOTES = 120;
@@ -76,9 +77,10 @@ export class InstrumentPage implements Page {
 				slider('Attack ramping', 'nVolRampUp', 2000, { enabled: isMPT, format: v => (v ? `${(v / 100).toFixed(2)} ms` : 'Default') }),
 				select('Interpolation', 'resampling', () => [[String(D.SRCMODE_DEFAULT), 'Default'], [String(D.SRCMODE_NEAREST), 'None'], [String(D.SRCMODE_LINEAR), 'Linear'], [String(D.SRCMODE_CUBIC), 'Cubic'], [String(D.SRCMODE_SINC8), 'Sinc'], [String(D.SRCMODE_SINC8LP), 'Sinc with low-pass'], [String(D.SRCMODE_AMIGA), 'Amiga']], isMPT),
 				selectControl({
-					label: 'Tuning', enabled: isMPT, options: () => [['', 'Regular'], ...this.tunings.map((t, i) => [String(i), app.text(t.name)] as const)],
+					label: 'Tuning', enabled: isMPT, options: () => [['', 'Regular'], ...this.tunings.map((t, i) => [String(i), t.name] as const)],
 					get: () => (this.ins.pTuning ? String(this.tunings.indexOf(this.ins.pTuning)) : ''), set: v => this.change(ins => { ins.pTuning = v === '' ? null : this.tunings[Number(v)]; }),
 				}),
+				h('div', { class: 'row' }, button('Edit Tunings…', () => { void tuningDialog(app); }, { class: 'tuning-button' })),
 				numberControl({ label: 'Lock pitch to BPM', min: 0, max: 1000, digits: 4, enabled: isMPT, title: 'The pitch follows the tempo; 0 = off', get: () => this.ins.pitchToTempoLock / D.TEMPO_FRACT, set: v => this.change(ins => { ins.pitchToTempoLock = Math.round(v * D.TEMPO_FRACT); }) }),
 			]),
 			group('Plugin and MIDI', [

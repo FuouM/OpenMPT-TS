@@ -7,6 +7,7 @@
 import { MIXBUFFERSIZE } from '../defs.ts';
 import { type MixPluginSlot, PluginMixMode } from '../mixplugin.ts';
 import { clamp, roundHalfAway } from '../util.ts';
+import { PLUGIN_PARAMETERS, type PluginParameterInfo } from './parameters.ts';
 
 const f = Math.fround;
 
@@ -89,6 +90,21 @@ export abstract class MixPlugin {
 	setDryRatio(ratio: number): void { this.dryRatio = clamp(f(ratio), 0, 1); }
 	modifyParameter(index: number, diff: number): void {
 		this.setParameter(index, clamp(f(this.getParameter(index) + diff), 0, 1));
+	}
+
+	private parameterInfo(index: number): PluginParameterInfo | undefined {
+		return PLUGIN_PARAMETERS[this.slot.libraryName.replace(' (Legacy)', '')]?.[index];
+	}
+	/** Name of a parameter, or an empty string if it does not exist (upstream: GetParamName) */
+	getParameterName(index: number): string { return this.parameterInfo(index)?.name ?? ''; }
+	/** Unit of a parameter (upstream: GetParamLabel) */
+	getParameterLabel(index: number): string {
+		const info = this.parameterInfo(index);
+		return info?.currentLabel?.(i => this.getParameter(i)) ?? info?.label ?? '';
+	}
+	/** Current value of a parameter as text without its unit (upstream: GetParamDisplay) */
+	getParameterDisplay(index: number): string {
+		return this.parameterInfo(index)?.display(this.getParameter(index), i => this.getParameter(i)) ?? '';
 	}
 
 	/** Restores the parameters stored in the module. */
