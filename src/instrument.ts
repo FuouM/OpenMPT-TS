@@ -4,6 +4,8 @@
 // TypeScript port of soundlib/ModInstrument.h and soundlib/ModInstrument.cpp.
 
 import * as D from './defs.ts';
+import type { SynthEvent } from './instrumentsynth.ts';
+import type { Tuning } from './tuning.ts';
 import { clamp, muldiv } from './util.ts';
 
 export interface EnvelopeNode {
@@ -128,6 +130,10 @@ export class ModInstrument {
 	nMidiDrumKey = 0;
 	midiPWD = 2;
 	nMixPlug = 0;
+	/** Custom tuning, or null to use the regular one of the format. */
+	pTuning: Tuning | null = null;
+	/** Synthesiser scripts (upstream: synth.m_scripts). */
+	synthScripts: SynthEvent[][] = [];
 	/** Tempo in units of 1 / TEMPO_FRACT BPM, or 0. */
 	pitchToTempoLock = 0;
 	readonly VolEnv = new InstrumentEnvelope();

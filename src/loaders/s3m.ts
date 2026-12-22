@@ -207,7 +207,12 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	else if(!(masterVolume & 0x7F)) snd.m_nSamplePreAmp = 48;
 	else snd.m_nSamplePreAmp = Math.max(masterVolume & 0x7F, 0x10);
 	const isStereo = (masterVolume & 0x80) !== 0 || snd.m_dwLastSavedWithVersion !== 0;
-	if(!isStereo) snd.m_nSamplePreAmp = muldivr(snd.m_nSamplePreAmp, 8, 11);
+	// Approximately as loud as in DOSBox and a real SoundBlaster 16
+	snd.m_nVSTiVolume = (cwtv & TRACKER_MASK) === TRK.SchismTracker && cwtv !== TRK.BeRoTrackerOld && schismVersion < schismDate(2018, 11, 12) ? 64 : 36;
+	if(!isStereo) {
+		snd.m_nSamplePreAmp = muldivr(snd.m_nSamplePreAmp, 8, 11);
+		snd.m_nVSTiVolume = muldivr(snd.m_nVSTiVolume, 8, 11);
+	}
 
 	const isAdlibChannel: boolean[] = [];
 	snd.ChnSettings.forEach((chn, i) => {
@@ -233,7 +238,8 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 	snd.setNumSamples(Math.min(smpNum, D.MAX_SAMPLES - 1));
 	let anySamples = false, anyADPCM = false, gusAddresses = 0;
 	for(let i = 0; i < snd.m_nSamples; i++) {
-		if(!file.seek(sampleOffsets[i] * 16) || !file.canRead(80)) continue;
+		const headerOffset = sampleOffsets[i] * 16;
+		if(!file.seek(headerOffset) || !file.canRead(80)) continue;
 		const smp = snd.Samples[i + 1];
 		const type = file.u8();
 		smp.filename = nullTerminated(file.str(12));
@@ -255,13 +261,14 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 			smp.nLoopStart = smp.nLoopEnd = 0;
 			smp.uFlags = 0;
 		}
+		if(type === 2) smp.SetAdlib(true, data.subarray(headerOffset + 16, headerOffset + 28));
 		smp.nVolume = Math.min(volume, 64) * 4;
 		smp.nC5Speed = c5speed;
 		if(isST3) smp.nC5Speed = type === 2 ? c5speed & 0xFFFF : Math.min(c5speed, 0xFFFF);
 		if(smp.nC5Speed === 0) smp.nC5Speed = 8363;
 		else if(smp.nC5Speed < 1024) smp.nC5Speed = 1024;
 
-		if(type >= 2) continue; // AdLib instruments are not supported and stay silent
+		if(type >= 2) continue;
 		if(length !== 0) {
 			const adpcm = pack === 4 && !(smpFlags & (SMP_16BIT | SMP_STEREO));
 			const format: SampleFormat = adpcm ? { bits: 8, stereo: false, encoding: 'adpcm' }
@@ -360,6 +367,7 @@ export function loadS3M(data: Uint8Array, create: ModuleFactory): SoundFile | nu
 		}
 	}
 
+	snd.formatType = 's3m';
 	snd.formatName = 'Scream Tracker 3';
 	snd.trackerName = tracker;
 	snd.charset = snd.m_dwLastSavedWithVersion ? 'windows-1252' : 'cp437';

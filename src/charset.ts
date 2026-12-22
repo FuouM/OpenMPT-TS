@@ -27,7 +27,7 @@ const LOW: Readonly<Partial<Record<Charset, Readonly<Record<number, string>>>>> 
 
 /** Module strings are kept as byte strings (one char per byte) until displayed. */
 export function decodeText(bytes: string, charset: Charset): string {
-	if(charset === 'utf-8') return new TextDecoder().decode(Uint8Array.from(bytes, c => c.charCodeAt(0)));
+	if(charset === 'utf-8') return new TextDecoder('utf-8', { ignoreBOM: true }).decode(Uint8Array.from(bytes, c => c.charCodeAt(0)));
 	const table = TABLES[charset], low = LOW[charset];
 	let out = '';
 	for(let i = 0; i < bytes.length; i++) {
@@ -39,7 +39,7 @@ export function decodeText(bytes: string, charset: Charset): string {
 
 /** Byte string for text; characters that do not exist in the character set become question marks. */
 export function encodeText(text: string, charset: Charset): string {
-	if(charset === 'utf-8') return String.fromCharCode(...new TextEncoder().encode(text));
+	if(charset === 'utf-8') return Array.from(new TextEncoder().encode(text), b => String.fromCharCode(b)).join('');
 	const table = TABLES[charset];
 	let out = '';
 	for(const c of text) {

@@ -7,12 +7,17 @@ import { defaultPlayBehaviour } from './behaviour.ts';
 import { defaultChannelSettings, type ModChannelSettings, PlayState, ResetFlags } from './channel.ts';
 import * as D from './defs.ts';
 import type { ModInstrument } from './instrument.ts';
+import type { SynthEvent } from './instrumentsynth.ts';
+import { OPL } from './opl.ts';
+import type { MixPluginSlot } from './mixplugin.ts';
 import { MidiMacroConfig } from './macros.ts';
 import { isNote, Pattern } from './modcommand.ts';
+import { AmigaFilter } from './paula.ts';
 import { RowVisitor } from './rowvisitor.ts';
 import { ModSample } from './sample.ts';
 import { ModSequence } from './sequence.ts';
 import type { Charset } from './charset.ts';
+import { TuningCollection } from './tuning.ts';
 import { clamp, muldiv } from './util.ts';
 
 /** Tick count that makes the player advance to the next row (upstream: TICKS_ROW_FINISHED). */
@@ -30,6 +35,7 @@ export const FORMAT_SPECS: Readonly<Record<number, FormatSpecs>> = {
 	[D.MOD_TYPE_S3M]: { patternsMax: 100, ordersMax: 255, tempoMin: 33, tempoMax: 255 },
 	[D.MOD_TYPE_XM]: { patternsMax: 256, ordersMax: 255, tempoMin: 32, tempoMax: 1000 },
 	[D.MOD_TYPE_IT]: { patternsMax: 240, ordersMax: 256, tempoMin: 32, tempoMax: 512 },
+	[D.MOD_TYPE_MPT]: { patternsMax: 4000, ordersMax: 4000, tempoMin: 32, tempoMax: 1000 },
 };
 const MPTM_TEMPO_MAX = 1000;
 
@@ -60,15 +66,25 @@ function mixLevelConfig(level: number): MixLevelConfig {
 }
 
 export class SoundFileBase {
-	readonly m_nType: number;
+	m_nType: number;
 	readonly ChnSettings: ModChannelSettings[] = [];
 	/** Samples, starting at index 1. Index 0 is always a silent dummy. */
 	readonly Samples: ModSample[] = [new ModSample()];
 	/** Instruments, starting at index 1. */
 	readonly Instruments: (ModInstrument | null)[] = [null];
 	readonly Patterns: (Pattern | null)[] = [];
-	readonly Order = new ModSequence();
+	/** Order lists; there is always at least one. */
+	readonly Sequences: ModSequence[] = [new ModSequence()];
+	currentSequence = 0;
+	/** Plugin slots, starting at index 0. Unused slots may be null. */
+	readonly m_MixPlugins: (MixPluginSlot | null)[] = [];
+	/** Custom tunings that the instruments can use. */
+	readonly m_tunings = new TuningCollection();
 	readonly m_MidiCfg = new MidiMacroConfig();
+	/** Script that controls all channels (Face The Music). */
+	m_globalScript: SynthEvent[] = [];
+	/** AdLib emulator; only exists if the module has AdLib instruments. */
+	m_opl: OPL | null = null;
 	m_nSamples = 0;
 	m_nInstruments = 0;
 
@@ -76,8 +92,15 @@ export class SoundFileBase {
 	m_songMessage = '';
 	m_songArtist = '';
 	charset: Charset = 'windows-1252';
+	/** File extension of the format, like 'xm'. */
+	formatType = '';
 	formatName = '';
 	trackerName = '';
+	/** Format of the song before it was converted, for formats like MO3 and GDM. */
+	originalFormatType = '';
+	originalFormatName = '';
+	/** Compression or package format that contained the module, like 'mmcmp'. */
+	containerType = '';
 
 	m_SongFlags = 0;
 	m_playBehaviour: Uint8Array;
@@ -87,8 +110,10 @@ export class SoundFileBase {
 	m_nResampling: number = D.SRCMODE_DEFAULT;
 	m_nDefaultGlobalVolume: number = D.MAX_GLOBAL_VOLUME;
 	m_nSamplePreAmp = 48;
-	m_nDefaultRowsPerBeat = 0;
-	m_nDefaultRowsPerMeasure = 0;
+	/** Volume of AdLib instruments and instrument plugins. */
+	m_nVSTiVolume = 48;
+	m_nDefaultRowsPerBeat = 4;
+	m_nDefaultRowsPerMeasure = 16;
 	m_nMinPeriod = 16;
 	m_nMaxPeriod = 32767;
 	/** Version of OpenMPT that saved the file, as 0xAABBCCDD, or 0. */
@@ -97,6 +122,8 @@ export class SoundFileBase {
 	m_tempoSwing: number[] = [];
 
 	m_nMixingFreq = 48000;
+	/** Amiga model used for playing Amiga modules, one of {@link AmigaFilter}. Call InitAmigaResampler() after changing it during playback. */
+	emulateAmiga: number = AmigaFilter.Off;
 	m_PlayState = new PlayState();
 	/** Number of additional times the song is played after it ended; -1 repeats forever. */
 	m_nRepeatCount = 0;
@@ -107,12 +134,23 @@ export class SoundFileBase {
 
 	constructor(type: number, numChannels: number) {
 		this.m_nType = type;
-		this.m_playBehaviour = defaultPlayBehaviour(type);
-		if(type === D.MOD_TYPE_MOD) this.m_SongFlags = D.SONG_ISAMIGA;
+		this.m_playBehaviour = defaultPlayBehaviour(this.GetBestSaveFormat());
+		// This is such an odd behaviour that it's unlikely that any of the other formats will need it by default.
+		if(type !== D.MOD_TYPE_IT && this.GetBestSaveFormat() === D.MOD_TYPE_IT) this.m_playBehaviour[D.kITInitialNoteMemory] = 0;
+		if(type & (D.MOD_TYPE_DIGI | D.MOD_TYPE_MED | D.MOD_TYPE_MOD | D.MOD_TYPE_OKT | D.MOD_TYPE_SFX | D.MOD_TYPE_STP)) this.m_SongFlags |= D.SONG_ISAMIGA;
+		if(type & (D.MOD_TYPE_AMF0 | D.MOD_TYPE_DIGI | D.MOD_TYPE_MTM)) this.m_SongFlags |= D.SONG_FORMAT_NO_VOLCOL;
 		for(let i = 0; i < Math.min(numChannels, D.MAX_BASECHANNELS); i++) this.ChnSettings.push(defaultChannelSettings());
 	}
 
+	/** Changes the format after loading and resets the playback behaviour to its defaults. */
+	SetType(type: number): void {
+		this.m_nType = type;
+		this.m_playBehaviour = defaultPlayBehaviour(this.GetBestSaveFormat());
+	}
+	/** The current order list. */
+	get Order(): ModSequence { return this.Sequences[this.currentSequence]; }
 	GetNumChannels(): number { return this.ChnSettings.length; }
+	GetNumSequences(): number { return this.Sequences.length; }
 	setSongFlag(flag: number, on: boolean): void {
 		this.m_SongFlags = on ? this.m_SongFlags | flag : this.m_SongFlags & ~flag;
 	}
@@ -130,11 +168,58 @@ export class SoundFileBase {
 		this.m_nMixLevels = level;
 		this.m_PlayConfig = mixLevelConfig(level);
 	}
-	get specs(): FormatSpecs { return FORMAT_SPECS[this.m_nType]; }
+	get specs(): FormatSpecs { return FORMAT_SPECS[this.GetBestSaveFormat()]; }
 
-	UseFinetuneAndTranspose(): boolean { return this.m_nType === D.MOD_TYPE_MOD || this.m_nType === D.MOD_TYPE_XM; }
+	/** The writable format that can represent this module best. */
+	GetBestSaveFormat(): number {
+		switch(this.m_nType) {
+		case D.MOD_TYPE_MOD:
+		case D.MOD_TYPE_S3M:
+		case D.MOD_TYPE_XM:
+		case D.MOD_TYPE_IT:
+		case D.MOD_TYPE_MPT:
+			return this.m_nType;
+		case D.MOD_TYPE_AMF0:
+		case D.MOD_TYPE_DIGI:
+		case D.MOD_TYPE_SFX:
+		case D.MOD_TYPE_STP:
+			return D.MOD_TYPE_MOD;
+		case D.MOD_TYPE_MED:
+			return this.m_nInstruments || this.Patterns.some((pat) => pat && pat.numRows !== 64) ? D.MOD_TYPE_XM : D.MOD_TYPE_MOD;
+		case D.MOD_TYPE_PSM:
+			if(this.GetNumSequences() > 1) return D.MOD_TYPE_MPT;
+			return this.GetNumChannels() > 16 || this.ChnSettings.some((chn) => (chn.dwFlags & D.CHN_SURROUND) || chn.nVolume !== 64) ? D.MOD_TYPE_IT : D.MOD_TYPE_S3M;
+		case D.MOD_TYPE_669:
+		case D.MOD_TYPE_FAR:
+		case D.MOD_TYPE_STM:
+		case D.MOD_TYPE_DSM:
+		case D.MOD_TYPE_AMF:
+		case D.MOD_TYPE_MTM:
+			return D.MOD_TYPE_S3M;
+		case D.MOD_TYPE_MID:
+			return D.MOD_TYPE_MPT;
+		default:
+			return D.MOD_TYPE_IT;
+		}
+	}
+	/** Changes the output sample rate. */
+	SetMixingFreq(freq: number): void {
+		this.m_nMixingFreq = freq;
+		this.m_opl?.setSampleRate(freq);
+	}
+
+	UseFinetuneAndTranspose(): boolean { 
+		return (this.m_nType & (D.MOD_TYPE_AMF0 | D.MOD_TYPE_DIGI | D.MOD_TYPE_MED | D.MOD_TYPE_MOD | D.MOD_TYPE_MTM | D.MOD_TYPE_OKT | D.MOD_TYPE_SFX | D.MOD_TYPE_STP | D.MOD_TYPE_XM)) !== 0;
+	}
 	PeriodsAreFrequencies(): boolean { return this.m_playBehaviour[D.kPeriodsAreHertz] !== 0 && !this.UseFinetuneAndTranspose(); }
-	UseCombinedPortamentoCommands(): boolean { return this.m_nType === D.MOD_TYPE_S3M || this.m_nType === D.MOD_TYPE_IT; }
+	UseCombinedPortamentoCommands(): boolean { 
+		return !(this.m_nType & (D.MOD_TYPE_MOD | D.MOD_TYPE_XM | D.MOD_TYPE_MT2 | D.MOD_TYPE_MED | D.MOD_TYPE_AMF0 | D.MOD_TYPE_DIGI | D.MOD_TYPE_STP | D.MOD_TYPE_DTM));
+	}
+	/** Range of the global volume in this format's patterns. */
+	GlobalVolumeRange(): number {
+		return this.m_nType & (D.MOD_TYPE_IT | D.MOD_TYPE_MPT | D.MOD_TYPE_IMF | D.MOD_TYPE_J2B | D.MOD_TYPE_MID | D.MOD_TYPE_AMS | D.MOD_TYPE_DBM | D.MOD_TYPE_PTM | D.MOD_TYPE_MDL | D.MOD_TYPE_DTM) ? 128 : 64;
+	}
+	SupportsOPL(): boolean { return (this.m_nType & (D.MOD_TYPE_S3M | D.MOD_TYPE_MPT)) !== 0; }
 
 	GetSampleIndex(note: number, instr: number): number {
 		let smp = instr;
@@ -155,6 +240,11 @@ export class SoundFileBase {
 		return x >>> (32 - bits);
 	}
 
+	/** Silences the emulated Amiga sound chip of all channels. A change of only the mixing frequency is noticed by the mixer itself. */
+	InitAmigaResampler(): void {
+		for(const chn of this.m_PlayState.Chn) chn.paulaState.init(this.m_nMixingFreq);
+	}
+
 	/** Duration of the current tick in frames. */
 	protected GetTickDuration(state: PlayState): number {
 		const freq = this.m_nMixingFreq;
@@ -165,7 +255,9 @@ export class SoundFileBase {
 			break;
 		case D.TempoMode.Modern: {
 			let accurate = freq * (60.0 / ((state.m_nMusicTempo / D.TEMPO_FRACT) * (state.m_nMusicSpeed * state.m_nCurrentRowsPerBeat)));
-			if(this.m_tempoSwing.length) accurate = (accurate * this.m_tempoSwing[state.m_nRow % this.m_tempoSwing.length]) / 16777216;
+			const pattern = this.Patterns[state.m_nPattern];
+			const swing = pattern?.tempoSwing.length ? pattern.tempoSwing : this.m_tempoSwing;
+			if(swing.length) accurate = (accurate * swing[state.m_nRow % swing.length]) / 16777216;
 			frames = Math.trunc(accurate);
 			state.m_dBufferDiff += accurate - frames;
 			if(state.m_dBufferDiff >= 1) {
@@ -189,8 +281,9 @@ export class SoundFileBase {
 			chn.nVolume = Math.min(chn.nVolume, 64);
 			if(chn.nPan > 256) chn.nPan = 128;
 		}
-		for(let i = 1; i <= this.m_nSamples; i++) {
+		for(let i = 0; i <= this.m_nSamples; i++) {
 			const smp = this.Samples[i];
+			smp.nLength = Math.min(smp.nLength, D.MAX_SAMPLE_LENGTH);
 			smp.sanitizeLoops();
 			if(smp.HasSampleData()) {
 				smp.precomputeLoops(this.m_playBehaviour[D.kITPingPongMode] !== 0);
@@ -199,6 +292,7 @@ export class SoundFileBase {
 				smp.uFlags &= ~(D.CHN_LOOP | D.CHN_PINGPONGLOOP | D.CHN_SUSTAINLOOP | D.CHN_PINGPONGSUSTAIN);
 			}
 			smp.nGlobalVol = Math.min(smp.nGlobalVol, 64);
+			if(smp.uFlags & D.CHN_ADLIB) this.m_opl ??= new OPL(this.m_nMixingFreq);
 		}
 		let maxInstr = 0;
 		for(let i = 1; i <= this.m_nInstruments; i++) {
@@ -212,9 +306,13 @@ export class SoundFileBase {
 		this.m_nDefaultRowsPerMeasure = Math.max(this.m_nDefaultRowsPerMeasure, this.m_nDefaultRowsPerBeat);
 		this.m_nDefaultGlobalVolume = clamp(this.m_nDefaultGlobalVolume, 0, D.MAX_GLOBAL_VOLUME);
 		this.m_nSamplePreAmp = Math.min(this.m_nSamplePreAmp, D.MAX_PREAMP);
+		this.m_nVSTiVolume = Math.min(this.m_nVSTiVolume, D.MAX_PREAMP);
 		if(this.UseFinetuneAndTranspose()) this.m_playBehaviour[D.kPeriodsAreHertz] = 0;
-		this.Order.shrink();
-		if(this.Order.restartPos >= this.Order.length) this.Order.restartPos = 0;
+		for(const order of this.Sequences) {
+			order.shrink();
+			if(order.restartPos >= order.length) order.restartPos = 0;
+		}
+		this.m_MixPlugins.forEach((plug, i) => plug?.sanitize(i));
 		if(this.m_dwLastSavedWithVersion) upgrade();
 		this.SetMixLevels(this.m_nMixLevels);
 		this.ResetPlayPos();
@@ -242,11 +340,12 @@ export class SoundFileBase {
 		s.m_nextPatStartRow = 0;
 		s.m_lTotalSampleCount = 0;
 		s.m_lastMovedChannel = D.CHANNELINDEX_INVALID;
+		s.m_globalScriptState.Initialize(this);
 	}
 
 	/** Upper tempo limit for tempo commands, in BPM. */
 	protected maxTempo(): number {
 		if(this.m_playBehaviour[D.kTempoClamp]) return 255;
-		return this.m_nType === D.MOD_TYPE_XM || this.m_nType === D.MOD_TYPE_IT ? this.specs.tempoMax : MPTM_TEMPO_MAX;
+		return this.m_nType & (D.MOD_TYPE_XM | D.MOD_TYPE_IT | D.MOD_TYPE_MPT) ? this.specs.tempoMax : MPTM_TEMPO_MAX;
 	}
 }

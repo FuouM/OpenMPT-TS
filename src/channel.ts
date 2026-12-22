@@ -6,7 +6,9 @@
 import * as D from './defs.ts';
 import { defineFields, type Fields, FieldStore } from './fields.ts';
 import type { ModInstrument } from './instrument.ts';
+import { GlobalScriptState, SynthStates } from './instrumentsynth.ts';
 import { ModCommand } from './modcommand.ts';
+import { PaulaState } from './paula.ts';
 import type { ModSample } from './sample.ts';
 
 const ENV_LAYOUT = { u32: ['nEnvPosition'], i16: ['nEnvValueAtReleaseJump'], u8: ['flags'] } as const;
@@ -29,25 +31,44 @@ const CHANNEL_LAYOUT = {
 		'filterY00', 'filterY01', 'filterY10', 'filterY11', 'nFilter_A0', 'nFilter_B0', 'nFilter_B1', 'nFilter_HP',
 		'dwFlags', 'dwOldFlags', 'nROfs', 'nLOfs', 'newLeftVol', 'newRightVol', 'nRealVolume', 'nRealPan',
 		'nVolume', 'nPan', 'nFadeOutVol', 'nPeriod', 'nC5Speed', 'nPortamentoDest', 'cachedPeriod', 'glissandoPeriod',
-		'nCalcVolume', 'nAutoVibDepth',
+		'nCalcVolume', 'nAutoVibDepth', 'm_PortamentoFineSteps', 'm_PortamentoTickSlide',
 	],
 	u16: [
 		// In upstream, nnaChannelAge shares its storage with nRestorePanOnNewNote.
-		'portamentoSlide', 'nRestorePanOnNewNote',
+		'portamentoSlide', 'nRestorePanOnNewNote', 'autoSlide', 'volSlideDownRemain', 'volSlideDownTotal', 'm_RowPlugParam',
 		'nnaGeneration', 'nMasterChn', 'swapSampleIndex',
 	],
 	i16: ['nFineTune', 'microTuning', 'nVolSwing', 'nPanSwing', 'nCutSwing', 'nResSwing'],
 	u8: [
 		'nGlobalVol', 'nInsVol', 'resamplingMode', 'nRestoreResonanceOnNewNote', 'nRestoreCutoffOnNewNote', 'nNote', 'nNNA',
-		'nLastNote', 'nArpeggioLastNote', 'nNewNote', 'nNewIns', 'nOldIns', 'nCommand', 'nArpeggio', 'nRetrigParam', 'nRetrigCount',
+		'nLastNote', 'nArpeggioLastNote', 'lastMidiNoteWithoutArp', 'nNewNote', 'nNewIns', 'nOldIns', 'nCommand', 'nArpeggio', 'nRetrigParam', 'nRetrigCount',
 		'nOldVolumeSlide', 'nOldFineVolUpDown', 'nOldPortaUp', 'nOldPortaDown', 'nOldFinePortaUpDown', 'nOldExtraFinePortaUpDown',
 		'nOldPanSlide', 'nOldChnVolSlide', 'nOldGlobalVolSlide', 'nAutoVibPos', 'nVibratoPos', 'nTremoloPos', 'nPanbrelloPos',
 		'nVibratoType', 'nVibratoSpeed', 'nVibratoDepth', 'nTremoloType', 'nTremoloSpeed', 'nTremoloDepth',
 		'nPanbrelloType', 'nPanbrelloSpeed', 'nPanbrelloDepth', 'nOldCmdEx', 'nOldVolParam', 'nOldTempo', 'nOldHiOffset',
 		'nCutOff', 'nResonance', 'nTremorCount', 'nTremorParam', 'nPatternLoopCount', 'nLeftVU', 'nRightVU', 'nActiveMacro',
-		'nFilterMode', 'nEFxSpeed', 'nEFxDelay', 'lastZxxParam',
+		'nFilterMode', 'nEFxSpeed', 'nEFxDelay', 'lastZxxParam', 'volSlideDownStart', 'noteSlideParam', 'noteSlideCounter', 'm_RowPlug',
 	],
 	i8: ['nTranspose', 'nPanbrelloOffset', 'nPanbrelloRandomMemory'],
+} as const;
+
+/** Slides that continue on the following rows without a command; bit numbers in ModChannel.autoSlide. */
+export const AutoSlide = {
+	TonePortamento: 0,
+	TonePortamentoWithDuration: 1,
+	PortamentoUp: 2,
+	PortamentoDown: 3,
+	FinePortamentoUp: 4,
+	FinePortamentoDown: 5,
+	PortamentoFC: 6,
+	FineVolumeSlideUp: 7,
+	FineVolumeSlideDown: 8,
+	VolumeDownETX: 9,
+	VolumeSlideSTK: 10,
+	VolumeDownWithDuration: 11,
+	GlobalVolumeSlide: 12,
+	Vibrato: 13,
+	Tremolo: 14,
 } as const;
 
 export const ResetFlags = {
@@ -83,6 +104,14 @@ export class ModChannel {
 	triggerNote = false;
 	isPaused = false;
 	portaTargetReached = false;
+	isPreviewNote = false;
+	fcPortaTick = false;
+	m_ReCalculateFreqOnFirstTick = false;
+	m_CalculateFreq = false;
+	m_plugParamValueStep = 0;
+	m_plugParamTargetValue = 0;
+	readonly synthState = new SynthStates();
+	readonly paulaState = new PaulaState();
 
 	/** Struct assignment. */
 	assign(src: ModChannel): void {
@@ -100,9 +129,16 @@ export class ModChannel {
 		this.triggerNote = src.triggerNote;
 		this.isPaused = src.isPaused;
 		this.portaTargetReached = src.portaTargetReached;
+		this.isPreviewNote = src.isPreviewNote;
+		this.fcPortaTick = src.fcPortaTick;
+		this.m_ReCalculateFreqOnFirstTick = src.m_ReCalculateFreqOnFirstTick;
+		this.m_CalculateFreq = src.m_CalculateFreq;
+		this.m_plugParamValueStep = src.m_plugParamValueStep;
+		this.m_plugParamTargetValue = src.m_plugParamTargetValue;
+		this.synthState.assign(src.synthState);
+		this.paulaState.assign(src.paulaState);
 	}
 
-	/** Integer part of the sample position. */
 	/** Whole frames of the position as an unsigned number: like in upstream, a position before the start counts as being far past the end. */
 	posUInt(): number { return Number(BigInt.asUintN(32, this.position >> 32n)); }
 	/** Sets the position to a whole frame. */
@@ -112,6 +148,12 @@ export class ModChannel {
 
 	setFlag(flag: number, on: unknown): void {
 		this.dwFlags = on ? this.dwFlags | flag : this.dwFlags & ~flag;
+	}
+
+	/** `command` is one of {@link AutoSlide}. */
+	isAutoSlide(command: number): boolean { return (this.autoSlide & (1 << command)) !== 0; }
+	setAutoSlide(command: number, on = true): void {
+		this.autoSlide = on ? this.autoSlide | (1 << command) : this.autoSlide & ~(1 << command);
 	}
 
 	GetEnvelope(envType: number): EnvInfo {
@@ -128,7 +170,7 @@ export class ModChannel {
 		const defaultSample = snd.m_nType === D.MOD_TYPE_MOD && sample0.HasSampleData() ? sample0 : null;
 		if(mask & ResetFlags.SetPosBasic) {
 			this.nNote = this.nNewNote = snd.m_playBehaviour[D.kITInitialNoteMemory] ? D.NOTE_MIN : D.NOTE_NONE;
-			this.nArpeggioLastNote = D.NOTE_NONE;
+			this.nArpeggioLastNote = this.lastMidiNoteWithoutArp = D.NOTE_NONE;
 			this.nNewIns = this.nOldIns = 0;
 			this.swapSampleIndex = 0;
 			this.pModSample = defaultSample;
@@ -140,6 +182,7 @@ export class ModChannel {
 			this.nFadeOutVol = 0;
 			this.dwFlags |= D.CHN_KEYOFF | D.CHN_NOTEFADE;
 			this.dwOldFlags = 0;
+			this.autoSlide = 0;
 			this.nInsVol = 64;
 			this.nnaGeneration = 0;
 			if(snd.m_playBehaviour[D.kITRetrigger]) {
@@ -151,8 +194,9 @@ export class ModChannel {
 			this.nEFxSpeed = 0;
 			this.prevNoteOffset = 0;
 			this.lastZxxParam = 0xFF;
-			this.isFirstTick = this.triggerNote = this.isPaused = this.portaTargetReached = false;
+			this.isFirstTick = this.triggerNote = this.isPreviewNote = this.isPaused = this.portaTargetReached = false;
 			this.rowCommand.clear();
+			this.synthState.Reset();
 		}
 		if(mask & ResetFlags.SetPosAdvanced) {
 			this.increment = 0n;
@@ -174,7 +218,8 @@ export class ModChannel {
 			this.nOldExtraFinePortaUpDown = this.nOldFinePortaUpDown = this.nOldPortaDown = this.nOldPortaUp = 0;
 			this.portamentoSlide = 0;
 			this.nMasterChn = 0;
-
+			this.m_ReCalculateFreqOnFirstTick = this.m_CalculateFreq = false;
+			this.m_PortamentoFineSteps = this.m_PortamentoTickSlide = 0;
 		}
 		if(mask & ResetFlags.ChannelSettings) {
 			const settings = snd.ChnSettings[sourceChannel];
@@ -193,9 +238,20 @@ export class ModChannel {
 	}
 
 	IsSamplePlaying(): boolean { return this.increment !== 0n; }
+	HasCustomTuning(): boolean { return this.pModInstrument !== null && this.pModInstrument.pTuning !== null; }
 	HasMIDIOutput(): boolean { return this.pModInstrument !== null && this.pModInstrument.HasValidMIDIChannel(); }
 	InSustainLoop(): boolean {
 		return (this.dwFlags & (D.CHN_LOOP | D.CHN_KEYOFF)) === D.CHN_LOOP && (this.pModSample!.uFlags & D.CHN_SUSTAINLOOP) !== 0;
+	}
+	/** Volume of an instrument plugin (0...256). */
+	GetVSTVolume(): number { return this.pModInstrument ? this.pModInstrument.nGlobalVol * 4 : this.nVolume; }
+	Stop(): void {
+		this.nPeriod = 0;
+		this.increment = 0n;
+		this.position = 0n;
+		this.nLeftVU = this.nRightVU = 0;
+		this.nVolume = 0;
+		this.pCurrentSample = false;
 	}
 	UpdateInstrumentVolume(smp: ModSample | null, ins: ModInstrument | null): void {
 		this.nInsVol = 64;
@@ -261,8 +317,10 @@ export interface ModChannelSettings {
 	nPan: number;
 	nVolume: number;
 	szName: string;
+	/** Plugin the channel is sent to, or 0. */
+	nMixPlugin: number;
 }
-export const defaultChannelSettings = (): ModChannelSettings => ({ dwFlags: 0, nPan: 128, nVolume: 64, szName: '' });
+export const defaultChannelSettings = (): ModChannelSettings => ({ dwFlags: 0, nPan: 128, nVolume: 64, szName: '', nMixPlugin: 0 });
 
 export class PlayState {
 	m_lTotalSampleCount = 0;
@@ -293,6 +351,7 @@ export class PlayState {
 	m_nGlobalVolumeDestination = 0;
 	m_lHighResRampingGlobalVolume = 0;
 	m_flags = 0;
+	readonly m_globalScriptState = new GlobalScriptState();
 	readonly ChnMix = new Uint16Array(D.MAX_CHANNELS);
 	readonly Chn: ModChannel[] = Array.from({ length: D.MAX_CHANNELS }, () => new ModChannel());
 

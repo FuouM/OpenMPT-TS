@@ -10,7 +10,7 @@ import type { SoundFile } from '../module.ts';
 import { ModSample } from '../sample.ts';
 import { clamp, FileReader, spacePadded, toInt8 } from '../util.ts';
 import { loadExtendedInstrumentProperties, loadExtendedSongProperties, readMessage, readNames, skipMixPlugins } from './extensions.ts';
-import { convertModCommand } from './mod.ts';
+import { convertModCommand } from './modtools.ts';
 import { encodedSize, readSample, type SampleFormat } from './sampleio.ts';
 import type { ModuleFactory } from './types.ts';
 import { majorMinor, openMPTVersion } from './versions.ts';
@@ -421,6 +421,7 @@ export function loadXM(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		if(!snd.isPattern(0xFE)) snd.removePatternFromOrder(0xFE);
 		if(!snd.isPattern(0xFF)) snd.Order.replace(0xFF, D.PATTERNINDEX_INVALID);
 	}
+	snd.formatType = 'xm';
 	snd.formatName = `FastTracker 2 v${majorMinor(version)}`;
 	snd.trackerName = tracker + (anyADPCM ? ' (ADPCM packed)' : '');
 	snd.charset = snd.m_dwLastSavedWithVersion || isMadTracker ? 'windows-1252' : 'cp437';

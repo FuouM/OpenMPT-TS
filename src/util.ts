@@ -95,7 +95,42 @@ export class FileReader {
 	i8(): number { return toInt8(this.le(1)); }
 	u16(): number { return this.le(2); }
 	u32(): number { return this.le(4); }
+	i16(): number { return toInt16(this.le(2)); }
+	i32(): number { return this.le(4) | 0; }
+	u24(): number { return this.le(3); }
 	u16be(): number { return this.be(2); }
+	i16be(): number { return toInt16(this.be(2)); }
+	u24be(): number { return this.be(3); }
+	u32be(): number { return this.be(4); }
+	i32be(): number { return this.be(4) | 0; }
+	f32(): number { return new DataView(this.bytes(4).buffer).getFloat32(0, true); }
+	f32be(): number { return new DataView(this.bytes(4).buffer).getFloat32(0); }
+	f64(): number { return new DataView(this.bytes(8).buffer).getFloat64(0, true); }
+	f64be(): number { return new DataView(this.bytes(8).buffer).getFloat64(0); }
+	/** Like `count` calls of u16, u16be, u32... */
+	array(count: number, read: 'u8' | 'i8' | 'u16' | 'i16' | 'u32' | 'u16be' | 'i16be' | 'u32be'): number[] {
+		return Array.from({ length: count }, () => this[read]());
+	}
+	/** Reads a null-terminated string and skips the terminator. */
+	cstr(maxLength = Infinity): string {
+		let s = '';
+		while(this.pos < this.data.length && s.length < maxLength) {
+			const c = this.data[this.pos++];
+			if(!c) break;
+			s += String.fromCharCode(c);
+		}
+		return s;
+	}
+	/** Variable-length integer as used in MIDI files. */
+	varInt(): number {
+		let v = 0, b: number;
+		do {
+			if(this.bytesLeft < 1) return 0;
+			b = this.u8();
+			v = v * 128 + (b & 0x7F);
+		} while(b & 0x80);
+		return v;
+	}
 	/** Reads `count` bytes; missing bytes are zero. */
 	bytes(count: number): Uint8Array {
 		const out = new Uint8Array(count);
@@ -124,6 +159,11 @@ export class FileReader {
 		const r = new FileReader(this.data.subarray(this.pos, end));
 		this.pos = end;
 		return r;
+	}
+	/** Sub-reader over the given part of the file. Does not move the cursor. */
+	sub(pos: number, length = Infinity): FileReader {
+		const start = Math.min(pos, this.data.length);
+		return new FileReader(this.data.subarray(start, Math.min(start + length, this.data.length)));
 	}
 	/** Little-endian integer with a size taken from the file. Oversized values use the low bytes. */
 	sizedInt(size: number, destSize = 4): number {

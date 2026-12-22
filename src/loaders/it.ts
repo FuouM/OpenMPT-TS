@@ -616,6 +616,7 @@ export function loadIT(data: Uint8Array, create: ModuleFactory): SoundFile | nul
 		// Resonant filters were introduced in IT 2.14. Avoid misinterpreting Zxx commands in older files.
 		snd.m_MidiCfg.clearZxxMacros();
 	}
+	snd.formatType = snd.m_nType === D.MOD_TYPE_MPT ? 'mptm' : 'it';
 	snd.formatName = `Impulse Tracker ${majorMinor(cmwt)}`;
 	snd.trackerName = tracker + (anyADPCM ? ' (ADPCM packed)' : '');
 	snd.charset = snd.m_dwLastSavedWithVersion ? 'windows-1252' : 'cp437';

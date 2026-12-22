@@ -231,10 +231,37 @@ export function skipMixPlugins(snd: SoundFile, file: FileReader, ignoreChannelCo
 	return { found, isBeRoTracker };
 }
 
-/** Reads a song message and normalises its line endings to \n. */
-export function readMessage(file: FileReader, length: number): string {
+export type LineEnding = 'cr' | 'lf' | 'crlf' | 'mixed' | 'auto';
+
+/** Reads a song message and normalises its line endings to \n (SongMessage::Read). */
+export function readMessage(file: FileReader, length: number, lineEnding: LineEnding = 'auto'): string {
 	const text = file.str(Math.min(length, file.bytesLeft)).replace(/\0+$/, '');
-	return text.replace(/\r\n?/g, '\n').replace(/\0/g, ' ');
+	if(lineEnding === 'auto') {
+		const count = (re: RegExp): number => text.match(re)?.length ?? 0;
+		const cr = count(/\r/g), lf = count(/\n/g), crlf = count(/\r\n/g);
+		lineEnding = cr === lf && cr === crlf ? 'crlf' : cr && !lf ? 'cr' : !cr && lf ? 'lf' : 'mixed';
+	}
+	let out = '';
+	for(let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if(c === '\r') {
+			out += lineEnding === 'lf' ? ' ' : '\n';
+			if(lineEnding === 'crlf') i++; // skip the LF
+		} else if(c === '\n') {
+			out += lineEnding === 'cr' || lineEnding === 'crlf' ? ' ' : '\n';
+		} else {
+			out += c === '\0' ? ' ' : c;
+		}
+	}
+	return out;
+}
+
+/** Reads a song message made of lines with a fixed length, which are separated by `padding` bytes. */
+export function readFixedLineMessage(file: FileReader, length: number, lineLength: number, padding = 0): string {
+	const text = file.str(Math.min(length, file.bytesLeft));
+	let out = '';
+	for(let pos = 0; pos < text.length; pos += lineLength + padding) out += text.slice(pos, pos + lineLength).replace(/[\0\r\n]/g, ' ') + '\n';
+	return out;
 }
 
 export function readNames(file: FileReader, size: number): string[] {

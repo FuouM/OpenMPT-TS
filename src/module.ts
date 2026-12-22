@@ -5,10 +5,7 @@
 import { defaultChannelSettings } from './channel.ts';
 import { decodeText } from './charset.ts';
 import * as D from './defs.ts';
-import { loadIT } from './loaders/it.ts';
-import { loadMOD } from './loaders/mod.ts';
-import { loadS3M } from './loaders/s3m.ts';
-import { loadXM } from './loaders/xm.ts';
+import { LOADERS } from './loaders/index.ts';
 import type { ModuleFactory } from './loaders/types.ts';
 import { upgradeModule } from './loaders/upgrade.ts';
 import { Player } from './player.ts';
@@ -56,8 +53,6 @@ export class SoundFile extends Player {
 	}
 }
 
-export type ModuleType = 'mod' | 's3m' | 'xm' | 'it';
-
 /** Resampling filters. `sinc` (8 taps with a low-pass filter when downsampling) is the default of libopenmpt. */
 export type Interpolation = 'nearest' | 'linear' | 'cubic' | 'sinc';
 
@@ -72,7 +67,8 @@ export interface ModuleOptions {
 }
 
 export interface ModuleMetadata {
-	type: ModuleType;
+	/** File extension of the format, like 'xm'. */
+	type: string;
 	/** Name of the file format, including its version. */
 	format: string;
 	/** Program that wrote the file, as far as it is known. */
@@ -92,10 +88,6 @@ export interface Position {
 	speed: number;
 }
 
-const LOADERS = [loadXM, loadIT, loadS3M, loadMOD];
-const TYPE_NAMES: Readonly<Record<number, ModuleType>> = {
-	[D.MOD_TYPE_MOD]: 'mod', [D.MOD_TYPE_S3M]: 's3m', [D.MOD_TYPE_XM]: 'xm', [D.MOD_TYPE_IT]: 'it',
-};
 const INTERPOLATION: Readonly<Record<Interpolation, number>> = {
 	nearest: D.SRCMODE_NEAREST, linear: D.SRCMODE_LINEAR, cubic: D.SRCMODE_CUBIC, sinc: D.SRCMODE_SINC8LP,
 };
@@ -106,7 +98,7 @@ export class Module {
 	readonly soundFile: SoundFile;
 	private cachedDuration = -1;
 
-	/** Loads a MOD, S3M, XM or IT file. Throws if the data is not a supported module. */
+	/** Loads a module file of any supported format. Throws if the data is not a supported module. */
 	constructor(data: Uint8Array | ArrayBuffer, options: ModuleOptions = {}) {
 		const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
 		const sampleRate = options.sampleRate ?? 48000;
@@ -117,10 +109,10 @@ export class Module {
 			snd = load(bytes, create);
 			if(snd) break;
 		}
-		if(!snd) throw new Error('Not a supported module file (MOD, S3M, XM or IT)');
+		if(!snd) throw new Error('Not a supported module file');
 		const loaded = snd;
 		loaded.finishLoading(() => upgradeModule(loaded));
-		loaded.m_nMixingFreq = sampleRate;
+		loaded.SetMixingFreq(sampleRate);
 		this.soundFile = loaded;
 		this.interpolation = options.interpolation ?? 'sinc';
 		this.stereoSeparation = options.stereoSeparation ?? 100;
@@ -149,7 +141,7 @@ export class Module {
 	get metadata(): ModuleMetadata {
 		const snd = this.soundFile, text = (s: string): string => decodeText(s, snd.charset);
 		return {
-			type: TYPE_NAMES[snd.m_nType], format: snd.formatName, tracker: snd.trackerName,
+			type: snd.formatType, format: snd.formatName, tracker: snd.trackerName,
 			title: text(snd.m_songName), artist: snd.m_songArtist, message: text(snd.m_songMessage),
 		};
 	}

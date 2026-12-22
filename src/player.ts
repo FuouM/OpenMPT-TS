@@ -6,8 +6,10 @@
 import { type ModChannel, PlayState } from './channel.ts';
 import * as D from './defs.ts';
 import { EffectsEngine, XM2MODFineTune } from './effects.ts';
-import type { ModCommand } from './modcommand.ts';
+import { isNote, type ModCommand } from './modcommand.ts';
 import { applyStereoSeparation, fillOffset, mixChannel } from './mixer.ts';
+import type { OPL } from './opl.ts';
+import { AmigaFilter } from './paula.ts';
 import { RowVisitor } from './rowvisitor.ts';
 import * as T from './tables.ts';
 import { clamp, idiv, muldiv, muldivr, saturateRoundUint32, toInt8 } from './util.ts';
@@ -20,6 +22,13 @@ const VOLUME_RAMP_DOWN_MICROSECONDS = 952;
 const FADE_SONG_MILLISECONDS = 100;
 const INT32_MAX = 0x7FFFFFFF;
 const RAMP_ONE = 1 << D.VOLUMERAMPPRECISION;
+const ITMPT = D.MOD_TYPE_IT | D.MOD_TYPE_MPT;
+const XMMT2 = D.MOD_TYPE_XM | D.MOD_TYPE_MT2;
+/** Vibrato waveform of DigiBooster (Pro). */
+const DBM_SINUS = [
+	33, 52, 69, 84, 96, 107, 116, 122, 125, 127, 125, 122, 116, 107, 96, 84,
+	69, 52, 33, 13, -8, -31, -54, -79, -104, -128, -104, -79, -54, -31, -8, 13,
+];
 
 export class Player extends EffectsEngine {
 	/** Interpolation used by samples that do not request a specific one. */
@@ -27,6 +36,9 @@ export class Player extends EffectsEngine {
 	/** 0 = mono, 128 = unchanged, 256 = doubled difference between left and right. */
 	stereoSeparation = 128;
 	private m_nMixChannels = 0;
+	/** Pitch modulation of the current channel if its instrument uses a custom tuning. */
+	private vibratoFactor = 1;
+	private arpeggioSteps = 0;
 	private readonly mixBuffer = new Int32Array(D.MIXBUFFERSIZE * 2);
 
 	private firstTick(): boolean { return (this.m_PlayState.m_flags & D.SONG_FIRSTTICK) !== 0; }
@@ -60,6 +72,7 @@ export class Player extends EffectsEngine {
 		this.m_PlayState = new PlayState();
 		this.m_nMixChannels = 0;
 		this.m_dryLOfsVol = this.m_dryROfsVol = 0;
+		this.m_opl?.Reset();
 		this.ResetPlayPos();
 	}
 
@@ -110,6 +123,7 @@ export class Player extends EffectsEngine {
 				this.m_dryLOfsVol = (this.m_dryLOfsVol + ofs[1]) | 0;
 			}
 		}
+		this.m_opl?.Mix(this.mixBuffer, count, idiv(65536 * this.m_nVSTiVolume, 48));
 	}
 
 	private FadeSong(msec: number): boolean {
@@ -176,12 +190,13 @@ export class Player extends EffectsEngine {
 	withFreshState<R>(callback: () => R): R {
 		const saved = {
 			state: this.m_PlayState, visited: this.m_visitedRows, repeat: this.m_nRepeatCount, mixChannels: this.m_nMixChannels,
-			dryL: this.m_dryLOfsVol, dryR: this.m_dryROfsVol, dryRun: this.m_dryRun,
+			dryL: this.m_dryLOfsVol, dryR: this.m_dryROfsVol, dryRun: this.m_dryRun, opl: this.m_opl,
 		};
 		this.m_PlayState = new PlayState();
 		this.m_visitedRows = new RowVisitor(this);
 		this.m_nRepeatCount = 0;
 		this.m_dryRun = true;
+		this.m_opl = null;
 		try {
 			this.ResetPlayPos();
 			return callback();
@@ -193,12 +208,14 @@ export class Player extends EffectsEngine {
 			this.m_dryLOfsVol = saved.dryL;
 			this.m_dryROfsVol = saved.dryR;
 			this.m_dryRun = saved.dryRun;
+			this.m_opl = saved.opl;
 		}
 	}
 
 	/** Processes the next tick without looking at the samples. Returns its length in frames, or 0 at the song end. */
 	protected processTickOnly(): number {
 		if(!this.ProcessRow() || this.m_PlayState.m_nMusicTempo === 0) return 0;
+		this.m_PlayState.m_globalScriptState.NextGlobalTick(this.m_PlayState, this);
 		const frames = this.GetTickDuration(this.m_PlayState);
 		this.m_PlayState.m_lTotalSampleCount += frames;
 		return frames;
@@ -266,7 +283,7 @@ export class Player extends EffectsEngine {
 		if(!s.m_nMusicSpeed) s.m_nMusicSpeed = 1;
 		if(s.m_nTickCount) {
 			s.m_flags &= ~D.SONG_FIRSTTICK;
-			if(this.m_nType !== D.MOD_TYPE_XM && (this.m_nType !== D.MOD_TYPE_MOD || (this.m_SongFlags & D.SONG_PT_MODE))
+			if(!(this.m_nType & XMMT2) && (this.m_nType !== D.MOD_TYPE_MOD || (this.m_SongFlags & D.SONG_PT_MODE))
 				&& s.m_nTickCount < s.TicksOnRow() && s.m_nTickCount % (s.m_nMusicSpeed + s.m_nFrameDelay) === 0) {
 				// Repeated rows of a pattern delay
 				s.m_flags |= D.SONG_FIRSTTICK;
@@ -347,6 +364,7 @@ export class Player extends EffectsEngine {
 			default: return T.ITSinusTable[position];
 			}
 		}
+		if(this.m_nType & (D.MOD_TYPE_DIGI | D.MOD_TYPE_DBM)) return DBM_SINUS[(position >>> 1) & 0x1F];
 		position &= 0x3F;
 		switch(type & 0x03) {
 		case 1: return (position < 32 ? 0 : 255) - position * 4;
@@ -370,7 +388,7 @@ export class Player extends EffectsEngine {
 		if(!(chn.dwFlags & D.CHN_TREMOLO) || ((this.m_SongFlags & D.SONG_PT_MODE) && firstTick)) return vol;
 		const it = this.behaviour(D.kITVibratoTremoloPanbrello);
 		if(vol > 0 || it) {
-			const attenuation = this.UseFinetuneAndTranspose() || it ? 5 : 6;
+			const attenuation = this.m_nType & (D.MOD_TYPE_XM | D.MOD_TYPE_MOD) || it ? 5 : 6;
 			let delta = this.GetVibratoDelta(chn.nTremoloType, chn.nTremoloPos);
 			if((chn.nTremoloType & 0x03) === 1 && this.behaviour(D.kFT2MODTremoloRampWaveform)) {
 				// FT2 and ProTracker compatibility: tremolo ramp down / triangle implementation is weird and affected by the vibrato position.
@@ -380,9 +398,11 @@ export class Player extends EffectsEngine {
 				if((vibPos & 0x3F) >= 32) ramp ^= 0x7F;
 				delta = (chn.nTremoloPos & 0x3F) >= 32 ? -ramp : ramp;
 			}
-			vol += idiv(delta * chn.nTremoloDepth, 1 << attenuation);
+			// The DMF tremolo only ever attenuates the volume.
+			if(this.m_nType === D.MOD_TYPE_DMF) vol -= idiv(vol * chn.nTremoloDepth * (64 - delta), 128 * 64);
+			else vol += idiv(delta * chn.nTremoloDepth, 1 << attenuation);
 		}
-		if(!firstTick || (this.m_nType === D.MOD_TYPE_IT && !(this.m_SongFlags & D.SONG_ITOLDEFFECTS))) {
+		if(!firstTick || ((this.m_nType & ITMPT) && !(this.m_SongFlags & D.SONG_ITOLDEFFECTS))) {
 			// IT compatibility: IT has different tremolo tables
 			chn.nTremoloPos += it ? 4 * chn.nTremoloSpeed : chn.nTremoloSpeed;
 		}
@@ -414,7 +434,7 @@ export class Player extends EffectsEngine {
 			} else {
 				let ontime = chn.nTremorParam >> 4;
 				let n = ontime + (chn.nTremorParam & 0x0F);
-				if(this.m_nType !== D.MOD_TYPE_IT || (this.m_SongFlags & D.SONG_ITOLDEFFECTS)) {
+				if(!(this.m_nType & ITMPT) || (this.m_SongFlags & D.SONG_ITOLDEFFECTS)) {
 					n += 2;
 					ontime++;
 				}
@@ -472,22 +492,27 @@ export class Player extends EffectsEngine {
 		chn.nRealPan = clamp(pan + idiv(val * (pan >= 128 ? 256 - pan : pan), 32), 0, 256);
 	}
 
-	/** Returns the new period. */
-	private ProcessPitchFilterEnvelope(chn: ModChannel, period: number): number {
-		if(!this.IsEnvelopeProcessed(chn, D.ENV_PITCH)) return period;
+	/** Returns the new period and, if a filter was applied, its cutoff (otherwise -1). */
+	private ProcessPitchFilterEnvelope(chn: ModChannel, period: number): [period: number, cutoff: number] {
+		if(!this.IsEnvelopeProcessed(chn, D.ENV_PITCH)) return [period, -1];
 		const filter = (chn.PitchEnv.flags & D.ENV_FILTER) !== 0;
 		const pos = this.envelopePosition(chn.PitchEnv.nEnvPosition);
 		if(pos < 0) {
-			if(this.behaviour(D.kITStoppedFilterEnvAtStart) && filter) this.SetupChannelFilter(chn, !(chn.dwFlags & D.CHN_FILTER), 0);
-			return period;
+			return [period, this.behaviour(D.kITStoppedFilterEnvAtStart) && filter ? this.SetupChannelFilter(chn, !(chn.dwFlags & D.CHN_FILTER), 0) : -1];
 		}
-		const val = chn.pModInstrument!.PitchEnv.GetValueFromPosition(pos, 512) - 256;
-		if(filter) {
-			this.SetupChannelFilter(chn, !(chn.dwFlags & D.CHN_FILTER), val);
-			return period;
+		const isAMS = this.m_nType === D.MOD_TYPE_AMS;
+		const amp = isAMS ? 64 : this.m_nType === D.MOD_TYPE_MDL ? 192 : 512;
+		const val = chn.pModInstrument!.PitchEnv.GetValueFromPosition(pos, amp, isAMS ? 255 : D.ENVELOPE_MAX) - amp / 2;
+		if(filter) return [period, this.SetupChannelFilter(chn, !(chn.dwFlags & D.CHN_FILTER), val)];
+		if(chn.HasCustomTuning()) {
+			if(chn.nFineTune !== val) {
+				chn.nFineTune = val;
+				chn.m_CalculateFreq = true;
+			}
+			return [period, -1];
 		}
 		const up = val >= 0 === this.PeriodsAreFrequencies();
-		return muldiv(period, (up ? T.LinearSlideUpTable : T.LinearSlideDownTable)[Math.min(Math.abs(val), 255)], 65536);
+		return [muldiv(period, (up ? T.LinearSlideUpTable : T.LinearSlideDownTable)[Math.min(Math.abs(val), 255)], 65536), -1];
 	}
 
 	private IncrementEnvelopePosition(chn: ModChannel, envType: number): void {
@@ -504,7 +529,7 @@ export class Player extends EffectsEngine {
 			// FT2-style envelope processing
 			if(env.dwFlags & D.ENV_LOOP) {
 				let end = nodes[env.nLoopEnd].tick;
-				if(this.m_nType !== D.MOD_TYPE_XM) end++;
+				if(!(this.m_nType & XMMT2)) end++;
 				// FT2 compatibility: if the sustain point is at the loop end and the sustain loop has been released, don't loop anymore.
 				const escapeLoop = env.nLoopEnd === env.nSustainEnd && (env.dwFlags & D.ENV_SUSTAIN) && (chn.dwFlags & D.CHN_KEYOFF) && this.behaviour(D.kFT2EnvelopeEscape);
 				if(position === end && !escapeLoop) position = nodes[env.nLoopStart].tick;
@@ -537,8 +562,8 @@ export class Player extends EffectsEngine {
 		}
 
 		if(envType === D.ENV_VOLUME && endReached) {
-			const isIT = this.m_nType === D.MOD_TYPE_IT;
-			if(isIT || (chn.dwFlags & D.CHN_KEYOFF)) chn.dwFlags |= D.CHN_NOTEFADE;
+			const isIT = (this.m_nType & ITMPT) !== 0;
+			if(isIT || ((chn.dwFlags & D.CHN_KEYOFF) && this.m_nType !== D.MOD_TYPE_MDL)) chn.dwFlags |= D.CHN_NOTEFADE;
 			if(last.value === 0 && (chn.nMasterChn > 0 || isIT)) {
 				// Stop channel if the last envelope node is silent anyway.
 				chn.dwFlags |= D.CHN_NOTEFADE;
@@ -551,6 +576,7 @@ export class Player extends EffectsEngine {
 	}
 
 	private IncrementEnvelopePositions(chn: ModChannel): void {
+		if(chn.isFirstTick && this.m_nType === D.MOD_TYPE_MED) return;
 		this.IncrementEnvelopePosition(chn, D.ENV_VOLUME);
 		this.IncrementEnvelopePosition(chn, D.ENV_PANNING);
 		this.IncrementEnvelopePosition(chn, D.ENV_PITCH);
@@ -591,6 +617,15 @@ export class Player extends EffectsEngine {
 	private ProcessArpeggio(chn: ModChannel, period: number): number {
 		const s = this.m_PlayState;
 		if(chn.nCommand === D.CMD_ARPEGGIO) {
+			if(chn.HasCustomTuning()) {
+				const step = s.m_nTickCount % 3;
+				this.arpeggioSteps = step === 0 ? 0 : step === 1 ? chn.nArpeggio >> 4 : chn.nArpeggio & 0x0F;
+				chn.m_CalculateFreq = true;
+				chn.m_ReCalculateFreqOnFirstTick = true;
+				return period;
+			}
+			// Note: MT2 resets the pitch on the first tick
+			if(this.m_nType === D.MOD_TYPE_MT2 && this.firstTick()) chn.nPeriod = period = this.GetPeriodFromNote(chn.nNote, chn.nFineTune, chn.nC5Speed);
 			if(this.behaviour(D.kITArpeggio)) {
 				// IT playback compatibility
 				const tick = s.m_nTickCount % (s.m_nMusicSpeed + s.m_nFrameDelay);
@@ -614,19 +649,23 @@ export class Player extends EffectsEngine {
 				}
 			} else {
 				// Other trackers
-				const step = s.m_nTickCount % 3;
+				let tick = s.m_nTickCount;
+				if(this.m_nType & (D.MOD_TYPE_DBM | D.MOD_TYPE_DIGI)) tick += 2;
+				if(this.m_nType === D.MOD_TYPE_SFX && tick > 3) tick ^= 3;
+				const step = tick % 3;
 				let note = this.m_nType !== D.MOD_TYPE_MOD ? chn.nNote : this.GetNoteFromPeriod(period, chn.nFineTune, chn.nC5Speed);
 				if(step === 1) note += chn.nArpeggio >> 4;
 				else if(step === 2) note += chn.nArpeggio & 0x0F;
-				if(note !== chn.nNote || this.behaviour(D.KST3PortaAfterArpeggio)) {
+				if(note !== chn.nNote || (this.m_nType & (D.MOD_TYPE_DBM | D.MOD_TYPE_DIGI | D.MOD_TYPE_STM)) || this.behaviour(D.KST3PortaAfterArpeggio)) {
 					if(this.m_SongFlags & D.SONG_PT_MODE) {
 						// Weird arpeggio wrap-around in ProTracker
 						if(note === D.NOTE_MIDDLEC + 24) return 65536;
 						if(note > D.NOTE_MIDDLEC + 24) note -= 37;
 					}
 					period = this.GetPeriodFromNote(note, chn.nFineTune, chn.nC5Speed);
+					if(this.m_nType & (D.MOD_TYPE_DBM | D.MOD_TYPE_DIGI | D.MOD_TYPE_PSM | D.MOD_TYPE_STM | D.MOD_TYPE_OKT | D.MOD_TYPE_SFX)) chn.nPeriod = period;
 					// The arpeggio note offset remains effective after the end of the current row in ScreamTracker 3.
-					if(this.behaviour(D.KST3PortaAfterArpeggio)) chn.nArpeggioLastNote = note;
+					else if(this.behaviour(D.KST3PortaAfterArpeggio)) chn.nArpeggioLastNote = note;
 				}
 			}
 		} else if(chn.rowCommand.command === D.CMD_HMN_MEGA_ARP) {
@@ -639,16 +678,30 @@ export class Player extends EffectsEngine {
 
 	private ProcessVibrato(chn: ModChannel, period: number): number {
 		if(!(chn.dwFlags & D.CHN_VIBRATO)) return period;
-		const firstTick = this.firstTick(), isIT = this.m_nType === D.MOD_TYPE_IT;
+		const firstTick = this.firstTick(), isIT = (this.m_nType & ITMPT) !== 0;
 		const itTables = this.behaviour(D.kITVibratoTremoloPanbrello), oldEffects = (this.m_SongFlags & D.SONG_ITOLDEFFECTS) !== 0;
-		const advance = !firstTick || (isIT && !oldEffects);
+		const advance = !firstTick || ((isIT || this.m_nType === D.MOD_TYPE_MED) && !oldEffects);
+		if(this.m_nType === D.MOD_TYPE_669) {
+			if(chn.nVibratoPos & 1) period += chn.nVibratoDepth * 167; // Already multiplied by 4, and it seems like the real factor here is 669... how original =)
+			chn.nVibratoPos++;
+			return period;
+		}
 		// IT compatibility: IT has different vibrato tables
 		if(advance && itTables) chn.nVibratoPos += 4 * chn.nVibratoSpeed;
 		let delta = this.GetVibratoDelta(chn.nVibratoType, chn.nVibratoPos);
-		if((this.m_SongFlags & D.SONG_PT_MODE) && firstTick) {
+		if(chn.HasCustomTuning()) {
+			// Hack implementation: scales the vibrato factor to [0.95; 1.05]
+			const f = Math.fround;
+			this.vibratoFactor = f(this.vibratoFactor + f(f(f(0.05) * (delta * chn.nVibratoDepth)) / f(128 * 60)));
+			chn.m_CalculateFreq = true;
+			chn.m_ReCalculateFreqOnFirstTick = this.m_PlayState.m_nTickCount + 1 === this.m_PlayState.m_nMusicSpeed;
+			if(advance && !itTables) chn.nVibratoPos += chn.nVibratoSpeed;
+			return period;
+		}
+		if(((this.m_SongFlags & D.SONG_PT_MODE) || (this.m_nType & (D.MOD_TYPE_DIGI | D.MOD_TYPE_DBM))) && firstTick) {
 			// ProTracker doesn't apply vibrato on the first tick.
 			return period;
-		} else if(this.UseFinetuneAndTranspose() && (chn.nVibratoType & 0x03) === 1) {
+		} else if((this.m_nType & (D.MOD_TYPE_XM | D.MOD_TYPE_MOD)) && (chn.nVibratoType & 0x03) === 1) {
 			// FT2 compatibility: vibrato ramp down table is upside down.
 			delta = -delta;
 		}
@@ -658,7 +711,9 @@ export class Player extends EffectsEngine {
 			depth = oldEffects ? 5 : 6;
 			if(!oldEffects) delta = -delta;
 		} else {
-			depth = this.m_SongFlags & D.SONG_S3MOLDVIBRATO ? 5 : isIT && !oldEffects ? 7 : 6;
+			depth = this.m_SongFlags & D.SONG_S3MOLDVIBRATO ? 5
+				: this.m_nType === D.MOD_TYPE_DTM ? 8
+				: (this.m_nType & (D.MOD_TYPE_DBM | D.MOD_TYPE_MTM)) || (isIT && !oldEffects) ? 7 : 6;
 			// ST3 compatibility: do not distinguish between vibrato types in effect memory.
 			if(this.behaviour(D.kST3VibratoMemory) && chn.rowCommand.command === D.CMD_FINEVIBRATO) depth += 2;
 		}
@@ -675,7 +730,8 @@ export class Player extends EffectsEngine {
 		const upTable = useFreq ? T.LinearSlideUpTable : T.LinearSlideDownTable;
 		const downTable = useFreq ? T.LinearSlideDownTable : T.LinearSlideUpTable;
 
-		if(this.behaviour(D.kITVibratoTremoloPanbrello)) {
+		const hasTuning = chn.HasCustomTuning();
+		if(this.behaviour(D.kITVibratoTremoloPanbrello) && !hasTuning && this.m_nType !== D.MOD_TYPE_MT2) {
 			// IT compatibility: autovibrato is so much different in IT that it is implemented separately.
 			if(!smp.nVibRate) return [period, 0];
 			const pos = chn.nAutoVibPos & 0xFF;
@@ -704,7 +760,7 @@ export class Player extends EffectsEngine {
 		// MPT's autovibrato code
 		let depth = chn.nAutoVibDepth;
 		const fullDepth = smp.nVibDepth * 256;
-		const isIT = this.m_nType === D.MOD_TYPE_IT;
+		const isIT = (this.m_nType & ITMPT) !== 0;
 		if(isIT) {
 			depth = Math.min(depth + smp.nVibSweep * 2, fullDepth);
 			chn.nAutoVibDepth = depth;
@@ -730,9 +786,18 @@ export class Player extends EffectsEngine {
 		case D.VIB_RAMP_DOWN: delta = ((0x40 - (chn.nAutoVibPos >> 1)) & 0x7F) - 0x40; break;
 		case D.VIB_RAMP_UP: delta = ((0x40 + (chn.nAutoVibPos >> 1)) & 0x7F) - 0x40; break;
 		case D.VIB_SQUARE: delta = chn.nAutoVibPos & 128 ? 64 : -64; break;
-		default: delta = -T.ITSinusTable[chn.nAutoVibPos & 0xFF];
+		default:
+			if(this.m_nType === D.MOD_TYPE_MT2) delta = idiv(-T.ITSinusTable[(chn.nAutoVibPos + 192) & 0xFF] + 64, 2); // Fix flat-sounding pads in "another worlds" by Eternal Engine.
+			else delta = -T.ITSinusTable[chn.nAutoVibPos & 0xFF];
 		}
 		let n = idiv(delta * depth, 256);
+		if(hasTuning) {
+			// Vib sweep is not taken into account here.
+			const f = Math.fround;
+			this.vibratoFactor = f(this.vibratoFactor + f(f(f(0.05) * (smp.nVibDepth * delta)) / 4096));
+			chn.m_CalculateFreq = true; // Finetune is changed, so recalculate the frequency.
+			return [period, 0];
+		}
 		if(this.m_nType === D.MOD_TYPE_XM) return [period + idiv(n, 64), 0];
 		const table = n < 0 ? downTable : upTable;
 		n = Math.abs(n);
@@ -781,8 +846,9 @@ export class Player extends EffectsEngine {
 		chn.dwFlags &= ~D.CHN_FASTVOLRAMP;
 	}
 
-	private HandleNoteChangeFilter(chn: ModChannel): void {
-		if(!chn.triggerNote) return;
+	/** Returns the volume of the modulator of AdLib instruments, or -1. */
+	private HandleNoteChangeFilter(chn: ModChannel): number {
+		if(!chn.triggerNote) return -1;
 		let useFilter = !(this.m_PlayState.m_flags & D.SONG_MPTFILTERMODE);
 		const ins = chn.pModInstrument;
 		if(ins) {
@@ -799,16 +865,18 @@ export class Player extends EffectsEngine {
 			chn.nVolSwing = chn.nPanSwing = 0;
 			chn.nCutSwing = chn.nResSwing = 0;
 		}
-		if((chn.nCutOff < 0x7F || this.behaviour(D.kITFilterBehaviour)) && useFilter) this.SetupChannelFilter(chn, true);
+		if((chn.nCutOff < 0x7F || this.behaviour(D.kITFilterBehaviour)) && useFilter && this.SetupChannelFilter(chn, true) >= 0) return chn.nCutOff >> 1;
+		return -1;
 	}
 
-	private GetChannelIncrement(chn: ModChannel, period: number, periodFrac: number): bigint {
-		let freq = this.GetFreqFromPeriod(period, chn.nC5Speed, periodFrac);
+	private GetChannelIncrement(chn: ModChannel, period: number, periodFrac: number): [increment: bigint, freq: number] {
+		let freq = chn.HasCustomTuning() ? chn.nPeriod : this.GetFreqFromPeriod(period, chn.nC5Speed, periodFrac);
 		const ins = chn.pModInstrument;
 		const finetune = ins ? chn.microTuning * ins.midiPWD : chn.microTuning;
 		if(finetune) freq = saturateRoundUint32(freq * Math.pow(2, finetune / (12 * 256 * 128)));
 		if(ins && ins.pitchToTempoLock) freq = muldivr(freq, this.m_PlayState.m_nMusicTempo, ins.pitchToTempoLock);
-		return (BigInt(Math.min(freq, INT32_MAX)) << 32n) / BigInt(this.m_nMixingFreq << D.FREQ_FRACBITS);
+		freq = Math.min(freq, INT32_MAX);
+		return [(BigInt(freq) << 32n) / BigInt(this.m_nMixingFreq << D.FREQ_FRACBITS), freq];
 	}
 
 	// ---------------------------------------------------------------- Ticks
@@ -817,6 +885,7 @@ export class Player extends EffectsEngine {
 	private ReadNote(): boolean {
 		const s = this.m_PlayState;
 		if(!this.ProcessRow() || s.m_nMusicTempo === 0) return false;
+		s.m_globalScriptState.NextGlobalTick(s, this);
 		s.m_nSamplesPerTick = this.GetTickDuration(s);
 		s.m_nBufferCount = s.m_nSamplesPerTick;
 
@@ -840,6 +909,8 @@ export class Player extends EffectsEngine {
 			chn.nRealVolume = 0;
 			chn.nCalcVolume = 0;
 			chn.nRampLength = 0;
+			this.vibratoFactor = 1;
+			this.arpeggioSteps = 0;
 			this.processChannel(chn, nChn, isPatternChannel);
 			this.updateChannelVolume(chn, nChn, isPatternChannel, masterVol);
 			chn.dwOldFlags = chn.dwFlags;
@@ -852,10 +923,12 @@ export class Player extends EffectsEngine {
 	private processChannel(chn: ModChannel, nChn: number, isPatternChannel: boolean): void {
 		const s = this.m_PlayState;
 		const ins = chn.pModInstrument;
+		const opl = chn.dwFlags & D.CHN_ADLIB ? this.m_opl : null;
+		chn.synthState.NextTick(s, nChn, this);
 		const samplePlaying = chn.nPeriod !== 0 && chn.nLength !== 0;
 		let period = 0;
 
-		if(samplePlaying || (isPatternChannel && ins?.nMixPlug)) {
+		if(samplePlaying || (isPatternChannel && (this.ChnSettings[nChn].nMixPlugin || ins?.nMixPlug))) {
 			let vol = chn.nVolume, insVol = chn.nInsVol;
 			if(this.behaviour(D.kITSwingBehaviour)) {
 				insVol = clamp(insVol + chn.nVolSwing, 0, 64);
@@ -927,9 +1000,15 @@ export class Player extends EffectsEngine {
 		if((chn.dwFlags & D.CHN_SURROUND) && !(s.m_flags & D.SONG_SURROUNDPAN) && this.behaviour(D.kITNoSurroundPan)) chn.nRealPan = 128;
 
 		// Setup initial filter for new note, then process Zxx effects
-		this.HandleNoteChangeFilter(chn);
+		const noteCutoff = this.HandleNoteChangeFilter(chn);
+		if(noteCutoff >= 0) opl?.Volume(nChn, noteCutoff, true);
 		this.ProcessMacroOnChannel(nChn);
-		if(samplePlaying) period = this.ProcessPitchFilterEnvelope(chn, period);
+		if(samplePlaying) {
+			let cutoff: number;
+			[period, cutoff] = this.ProcessPitchFilterEnvelope(chn, period);
+			// Cutoff doubles as modulator intensity for FM instruments
+			if(cutoff >= 0) opl?.Volume(nChn, idiv(cutoff, 4) & 0xFF, true);
+		}
 
 		// Advance vibrato and apply it twice if both columns contain vibrato commands
 		const cmd = chn.rowCommand.command;
@@ -937,7 +1016,7 @@ export class Player extends EffectsEngine {
 			if(this.m_nType === D.MOD_TYPE_XM) {
 				// XM Compatibility: vibrato should be advanced twice (but not added up) if both volume-column and effect column vibrato is present.
 				if(!this.firstTick()) chn.nVibratoPos += chn.nVibratoSpeed;
-			} else if(this.m_nType === D.MOD_TYPE_IT) {
+			} else if(this.m_nType & ITMPT) {
 				// IT Compatibility: vibrato should be applied twice.
 				this.Vibrato(chn, chn.rowCommand.vol);
 				period = this.ProcessVibrato(chn, period);
@@ -947,6 +1026,8 @@ export class Player extends EffectsEngine {
 		period = this.ProcessVibrato(chn, period);
 
 		if(samplePlaying) {
+			period = chn.synthState.ApplyChannelState(chn, period, this);
+			period = s.m_globalScriptState.ApplyGlobalState(s, nChn, period, this);
 			let frac: number;
 			[period, frac] = this.ProcessSampleAutoVibrato(chn, period);
 			if(period <= this.m_nMinPeriod) {
@@ -954,7 +1035,14 @@ export class Player extends EffectsEngine {
 				if(this.behaviour(D.kST3LimitPeriod)) chn.nLength = 0;
 				period = this.m_nMinPeriod;
 			}
-			chn.increment = this.GetChannelIncrement(chn, period, frac) || 1n;
+			if(chn.HasCustomTuning() && (chn.m_CalculateFreq || (chn.m_ReCalculateFreqOnFirstTick && s.m_nTickCount === 0))) {
+				this.RecalcTuningFreq(chn);
+				if(!chn.m_CalculateFreq) chn.m_ReCalculateFreqOnFirstTick = false;
+				else chn.m_CalculateFreq = false;
+			}
+			const [increment, freq] = this.GetChannelIncrement(chn, period, frac);
+			chn.increment = increment || 1n;
+			if(opl && !(chn.dwFlags & (D.CHN_MUTE | D.CHN_SYNCMUTE))) this.updateOPL(opl, chn, nChn, freq);
 		}
 
 		// Increment envelope positions
@@ -966,6 +1054,48 @@ export class Player extends EffectsEngine {
 			chn.nROfs = chn.nLOfs = 0;
 		}
 		chn.setFlag(D.CHN_VOLUMERAMP, (chn.nRealVolume | chn.rightVol | chn.leftVol) !== 0 && !(chn.dwFlags & D.CHN_ADLIB));
+	}
+
+	/** Computes the playback frequency of an instrument with a custom tuning. */
+	private RecalcTuningFreq(chn: ModChannel): void {
+		const ins = chn.pModInstrument!, tuning = ins.pTuning!;
+		let note = isNote(chn.nNote) ? chn.nNote : chn.nLastNote;
+		if(this.behaviour(D.kITRealNoteMapping) && isNote(note)) note = ins.NoteMap[note - D.NOTE_MIN];
+		const f = Math.fround;
+		const ratio = f(tuning.GetRatio(note - D.NOTE_MIDDLEC + this.arpeggioSteps, chn.nFineTune + chn.m_PortamentoFineSteps));
+		chn.nPeriod = saturateRoundUint32(f(f(f(f(chn.nC5Speed) * this.vibratoFactor) * ratio) * (1 << D.FREQ_FRACBITS)));
+	}
+
+	/** Sends the pitch, volume and panning of an AdLib instrument to the emulator. */
+	private updateOPL(opl: OPL, chn: ModChannel, nChn: number, freq: number): void {
+		const isS3M = this.m_nType === D.MOD_TYPE_S3M;
+		const doProcess = this.behaviour(D.kOPLFlexibleNoteOff) || !(chn.dwFlags & D.CHN_NOTEFADE) || isS3M;
+		if(doProcess && !(isS3M && (chn.dwFlags & D.CHN_KEYOFF))) {
+			// In ST3, a sample rate of 8363 Hz is mapped to middle-C, which is 261.625 Hz in a tempered scale at A4 = 440.
+			// Note that we have to translate our "sample rate" into actual Hertz.
+			const milliHertz = muldivr(freq, 261625, 8363 << D.FREQ_FRACBITS);
+			const keyOff = (chn.dwFlags & D.CHN_KEYOFF) !== 0 || ((chn.dwFlags & D.CHN_NOTEFADE) !== 0 && chn.nFadeOutVol === 0);
+			if(!this.behaviour(D.kOPLNoteStopWith0Hz) || !keyOff)
+				opl.Frequency(nChn, milliHertz, keyOff, this.behaviour(D.kOPLBeatingOscillators));
+		}
+		if(doProcess) {
+			// Scale volume to OPL range (0...63).
+			opl.Volume(nChn, muldivr(chn.nCalcVolume * chn.nGlobalVol * chn.nInsVol, 63, 1 << 26) & 0xFF, false);
+			chn.nRealPan = opl.Pan(nChn, chn.nRealPan) * 128 + 128;
+		}
+		// Deallocate OPL channels for notes that are most definitely never going to play again.
+		const env = chn.pModInstrument?.VolEnv;
+		const last = env?.nodes[env.nodes.length - 1];
+		if(env && last && (env.dwFlags & (D.ENV_ENABLED | D.ENV_LOOP | D.ENV_SUSTAIN)) === D.ENV_ENABLED
+			&& chn.VolEnv.nEnvPosition >= last.tick && last.value === 0) {
+			opl.NoteCut(nChn);
+			if(!this.behaviour(D.kOPLNoResetAtEnvelopeEnd)) chn.dwFlags &= ~D.CHN_ADLIB;
+			chn.dwFlags |= D.CHN_NOTEFADE;
+			chn.nFadeOutVol = 0;
+		} else if(this.behaviour(D.kOPLFlexibleNoteOff) && (chn.dwFlags & D.CHN_NOTEFADE) && chn.nFadeOutVol === 0) {
+			opl.NoteCut(nChn);
+			chn.dwFlags &= ~D.CHN_ADLIB;
+		}
 	}
 
 	/** Prepares the mixer parameters of a channel. */
@@ -1009,8 +1139,9 @@ export class Player extends EffectsEngine {
 		// Interpolation type
 		const isKnown = (mode: number): boolean => mode >= 0 && mode < D.SRCMODE_DEFAULT;
 		if(chn.pModInstrument && isKnown(chn.pModInstrument.resampling)) chn.resamplingMode = chn.pModInstrument.resampling;
-		else chn.resamplingMode = isKnown(this.m_nResampling) ? this.m_nResampling : this.srcMode;
-		if(chn.increment === 0x100000000n && !((chn.dwFlags & D.CHN_VIBRATO) || chn.nAutoVibDepth)) {
+		else if(isKnown(this.m_nResampling)) chn.resamplingMode = this.m_nResampling;
+		else chn.resamplingMode = (this.m_SongFlags & D.SONG_ISAMIGA) && this.emulateAmiga !== AmigaFilter.Off ? D.SRCMODE_AMIGA : this.srcMode;
+		if(chn.increment === 0x100000000n && !((chn.dwFlags & D.CHN_VIBRATO) || chn.nAutoVibDepth || chn.resamplingMode === D.SRCMODE_AMIGA)) {
 			// Exact sample rate match, do not interpolate at all
 			chn.resamplingMode = D.SRCMODE_NEAREST;
 		}
