@@ -1,0 +1,145 @@
+// Copyright (c) 2004-2026, OpenMPT Project Developers and Contributors
+// Copyright (c) 1997-2003, Olivier Lapicque
+// BSD-3-Clause, see LICENSE.
+// TypeScript port of soundlib/ModSample.h and soundlib/ModSample.cpp.
+
+import * as D from './defs.ts';
+import { clamp, saturateRoundInt32, saturateRoundUint32 } from './util.ts';
+
+/** Number of frames that are precomputed around loop points for the interpolators. */
+export const LOOKAHEAD = 16;
+const MAX_SAMPLING_POINT_SIZE = 4;
+
+export class ModSample {
+	nLength = 0;
+	nLoopStart = 0;
+	nLoopEnd = 0;
+	nSustainStart = 0;
+	nSustainEnd = 0;
+	nC5Speed = 8363;
+	nPan = 128;
+	nVolume = 256;
+	nGlobalVol = 64;
+	uFlags = 0;
+	RelativeTone = 0;
+	nFineTune = 0;
+	nVibType: number = D.VIB_SINE;
+	nVibSweep = 0;
+	nVibDepth = 0;
+	nVibRate = 0;
+	name = '';
+	filename = '';
+	cues: number[] = new Array<number>(9).fill(D.MAX_SAMPLE_LENGTH);
+
+	/** Waveform including the guard areas, or null. The first frame is at index {@link start}. */
+	data: Int8Array | Int16Array | null = null;
+	/** Element index of the first frame in {@link data}. */
+	start = 0;
+
+	constructor(type = 0) {
+		if(type === D.MOD_TYPE_XM) this.uFlags = D.CHN_PANNING;
+	}
+
+	get is16Bit(): boolean { return (this.uFlags & D.CHN_16BIT) !== 0; }
+	get numChannels(): number { return this.uFlags & D.CHN_STEREO ? 2 : 1; }
+	setFlag(flag: number, on = true): void {
+		this.uFlags = on ? this.uFlags | flag : this.uFlags & ~flag;
+	}
+	HasSampleData(): boolean { return this.data !== null && this.nLength !== 0; }
+
+	/** Allocates a zeroed waveform for the current length and sample format. */
+	allocate(): boolean {
+		this.data = null;
+		if(this.nLength === 0 || this.nLength > D.MAX_SAMPLE_LENGTH) return false;
+		const elements = (this.nLength + (MAX_SAMPLING_POINT_SIZE + 1 + 4 + 4) * LOOKAHEAD) * this.numChannels;
+		if(this.is16Bit) {
+			this.data = new Int16Array(elements);
+			this.start = (LOOKAHEAD * MAX_SAMPLING_POINT_SIZE) / 2;
+		} else {
+			this.data = new Int8Array(elements);
+			this.start = LOOKAHEAD * MAX_SAMPLING_POINT_SIZE;
+		}
+		return true;
+	}
+
+	sanitizeLoops(): void {
+		this.nSustainEnd = Math.min(this.nSustainEnd, this.nLength);
+		this.nLoopEnd = Math.min(this.nLoopEnd, this.nLength);
+		if(this.nSustainStart >= this.nSustainEnd) {
+			this.nSustainStart = this.nSustainEnd = 0;
+			this.uFlags &= ~(D.CHN_SUSTAINLOOP | D.CHN_PINGPONGSUSTAIN);
+		}
+		if(this.nLoopStart >= this.nLoopEnd) {
+			this.nLoopStart = this.nLoopEnd = 0;
+			this.uFlags &= ~(D.CHN_LOOP | D.CHN_PINGPONGLOOP);
+		}
+	}
+
+	/** Fills the guard areas so that interpolation across loop points is seamless. */
+	precomputeLoops(itPingPongMode: boolean): void {
+		if(!this.HasSampleData()) return;
+		this.sanitizeLoops();
+		const data = this.data!, start = this.start, chns = this.numChannels;
+		const after = start + this.nLength * chns;
+		for(let i = 0; i < LOOKAHEAD; i++) {
+			for(let c = 0; c < chns; c++) {
+				data[after + i * chns + c] = data[after - chns + c];
+				data[start - (i + 1) * chns + c] = data[start + c];
+			}
+		}
+		const loopTarget = after + chns * LOOKAHEAD;
+		if(this.uFlags & D.CHN_LOOP) {
+			precomputeLoop(data, loopTarget, start + this.nLoopStart * chns, this.nLoopEnd - this.nLoopStart,
+				chns, (this.uFlags & D.CHN_PINGPONGLOOP) !== 0, itPingPongMode);
+		}
+		if(this.uFlags & D.CHN_SUSTAINLOOP) {
+			precomputeLoop(data, loopTarget + 4 * chns * LOOKAHEAD, start + this.nSustainStart * chns, this.nSustainEnd - this.nSustainStart,
+				chns, (this.uFlags & D.CHN_PINGPONGSUSTAIN) !== 0, itPingPongMode);
+		}
+	}
+
+	transposeToFrequency(): void { this.nC5Speed = transposeToFrequency(this.RelativeTone, this.nFineTune); }
+	frequencyToTranspose(): void {
+		if(!this.nC5Speed) {
+			this.RelativeTone = this.nFineTune = 0;
+			return;
+		}
+		const f2t = clamp(saturateRoundInt32(Math.log(this.nC5Speed * (1.0 / 8363.0)) * (12.0 * 128.0 * (1.0 / Math.LN2))), -16384, 16383);
+		this.RelativeTone = (Math.trunc(f2t / 128) << 24) >> 24;
+		this.nFineTune = f2t % 128 | 0;
+	}
+	setDefaultCuePoints(): void {
+		for(let i = 0; i < 9; i++) this.cues[i] = (i + 1) << 11;
+	}
+}
+
+function precomputeLoop(data: Int8Array | Int16Array, target: number, source: number, loopEnd: number, chns: number, pingpong: boolean, itPingPong: boolean): void {
+	if(loopEnd <= 0) return;
+	for(const forward of [true, false]) {
+		const numSamples = 2 * LOOKAHEAD + (forward ? 1 : 0);
+		let dest = target + chns * (2 * LOOKAHEAD - 1);
+		let readPosition = loopEnd - 1;
+		const writeIncrement = forward ? 1 : -1;
+		let readIncrement = writeIncrement;
+		for(let i = 0; i < numSamples; i++) {
+			for(let c = 0; c < chns; c++) data[dest + c] = data[source + readPosition * chns + c];
+			dest += writeIncrement * chns;
+			if(readPosition === loopEnd - 1 && readIncrement > 0) {
+				if(pingpong) {
+					readIncrement = -1;
+					if(itPingPong && readPosition > 0) readPosition--;
+				} else {
+					readPosition = 0;
+				}
+			} else if(readPosition === 0 && readIncrement < 0) {
+				if(pingpong) readIncrement = 1;
+				else readPosition = loopEnd - 1;
+			} else {
+				readPosition += readIncrement;
+			}
+		}
+	}
+}
+
+export const transposeToFrequency = (transpose: number, finetune: number): number =>
+	saturateRoundUint32(Math.pow(2.0, (transpose * 128.0 + finetune) * (1.0 / (12.0 * 128.0))) * 8363.0);
