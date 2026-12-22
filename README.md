@@ -9,8 +9,22 @@ It loads tracker modules, renders them to PCM, converts and saves them, without 
 - **Compressed files**: MMCMP, XPK, PowerPacker and UMX
 - **Saving**: MOD, S3M, XM, IT and MPTM, with conversion between them
 - AdLib/OPL instruments, custom tunings, the built-in plugins, Ogg Vorbis and MP3 samples
+- **Tracker**: an editor that runs in the browser, with patterns, samples, instruments and plugins
 
-## Usage
+## Tracker
+
+```sh
+npm install
+npm run web        # builds it and serves it on http://localhost:8080/
+npm run build:web  # only builds it: dist-web/ can be put on any static web server
+```
+
+It opens and saves files on your computer; nothing is uploaded. Most keys are the same as in OpenMPT; F1 shows them.
+The user interface was written for the browser and is not a port of the original one. It was only tested in Chromium.
+
+`src/editor` contains the editing functions without any user interface.
+
+## Library
 
 ```ts
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -71,6 +85,7 @@ playing everything, so notes that are already sounding there can differ from con
 ## Not ported
 
 - VST plugins and MIDI output
+- In the tracker: changing the keys, the chord and tuning editors, MIDI macros, and tempo swing
 - Samples stored in separate files
 
 ## Development

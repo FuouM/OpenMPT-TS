@@ -25,7 +25,9 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "typecheck": "tsc -p tsconfig.json",
+    "build:web": "tsc -p tsconfig.web.json && node tools/build-web.ts",
+    "web": "npm run build:web && node tools/serve.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.web.json --noEmit",
     "test": "node --test \"test/*.test.ts\"",
     "prepack": "npm run build"
   },
