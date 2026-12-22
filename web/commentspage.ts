@@ -3,14 +3,14 @@
 // Song message.
 
 import { affects } from './app.ts';
-import { attempt, h } from './dom.ts';
+import { attempt, h, textArea } from './dom.ts';
 import type { Page, PageContext } from './pages.ts';
 
 export class CommentsPage implements Page {
 	readonly el: HTMLElement;
 
 	constructor({ app }: PageContext) {
-		const text = h('textarea', { class: 'comments', 'aria-label': 'Song message', spellcheck: 'false', placeholder: 'Message to the listeners' });
+		const text = textArea({ class: 'comments', 'aria-label': 'Song message', placeholder: 'Message to the listeners' });
 		// Typing is a single undo step until the text field is left.
 		text.addEventListener('input', () => attempt(() => app.doc.setSongProperties({ message: app.encode(text.value) }, { merge: 'comments' })));
 		text.addEventListener('blur', () => app.doc.history.endMerge());

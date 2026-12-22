@@ -8,7 +8,7 @@ import {
 } from '../src/editor/index.ts';
 import { clamp, hex } from '../src/util.ts';
 import type { App } from './app.ts';
-import { attempt, type Control, dialog, formDialog, group, h, newId, toast } from './dom.ts';
+import { attempt, box, dialog, field, formDialog, h, selectBox, textInput, toast } from './dom.ts';
 
 const FADE_LAW_NAMES: Readonly<Record<FadeLaw, string>> = {
 	linear: 'Linear', exponential: 'Exponential', squareRoot: 'Square Root', logarithmic: 'Logarithmic', quarterSine: 'Quarter Sine', halfSine: 'Half Sine',
@@ -79,37 +79,34 @@ let lastValues: Record<string, string> = {};
 export async function findDialog(app: App): Promise<{ search: Search; action: 'find' | 'replaceAll' } | null> {
 	const { snd } = app, type = snd.m_nType, controls: Record<string, HTMLInputElement | HTMLSelectElement> = {};
 	const input = (key: string, label: string, placeholder = ''): HTMLElement => {
-		const id = newId();
-		controls[key] = h('input', { id, type: 'text', placeholder, size: 6, value: lastValues[key] ?? '', autocomplete: 'off' });
-		return h('span', { class: 'field' }, h('label', { for: id }, label), controls[key]);
+		controls[key] = textInput({ placeholder, size: 6, value: lastValues[key] ?? '' });
+		return field(label, controls[key]);
 	};
 	const select = (key: string, label: string, options: readonly (readonly [string, string])[]): HTMLElement => {
-		const id = newId();
-		controls[key] = h('select', { id }, ...options.map(([value, text]) => h('option', { value }, text)));
+		controls[key] = selectBox(options);
 		if(options.some(([value]) => value === lastValues[key])) controls[key].value = lastValues[key];
-		return h('span', { class: 'field' }, h('label', { for: id }, label), controls[key]);
+		return field(label, controls[key]);
 	};
 	const line = (...items: HTMLElement[]): HTMLElement => h('div', { class: 'form-line' }, ...items);
 	const volumes = VOLUME_COMMANDS.filter(c => c.formats & type).map(c => [String(c.volcmd), volumeCommandName(type, c)] as const);
 	const effects = effectsOf(type).map(e => [String(EFFECTS.indexOf(e)), effectName(type, e)] as const);
 	const modes = [['set', 'Set to'], ['add', 'Add'], ['scale', 'Multiply by %']] as const;
-	const render = (g: Control): HTMLElement => g.el;
 	const content = [
 		h('p', {}, 'Empty fields are ignored. Ranges can be written as 10-20.'),
-		render(group('Find', [
+		box('Find', [
 			line(input('note', 'Note', 'C-5'), input('instr', 'Instrument', '1-99')),
-			volumes.length ? line(select('volcmd', 'Volume command', [['', 'Any'], ...volumes]), input('vol', 'Value', '0-64')) : h('span'),
+			volumes.length ? line(select('volcmd', 'Volume command', [['', 'Any'], ...volumes]), input('vol', 'Value', '0-64')) : null,
 			line(select('effect', 'Effect', [['', 'Any'], ...effects]), input('param', 'Parameter (hex)', '00-FF')),
 			line(select('scope', 'Search in', [['song', 'Whole song'], ['pattern', 'This pattern'], ...(app.hasSelection ? [['selection', 'Selection'] as const] : [])]), input('channels', 'Channels', `1-${snd.GetNumChannels()}`)),
-		])),
-		render(group('Replace with', [
+		]),
+		box('Replace with', [
 			line(input('newNote', 'Note', 'C-5'), input('transpose', 'or transpose by', '+12')),
 			line(select('instrMode', 'Instrument', modes), input('newInstr', 'Value')),
-			volumes.length ? line(select('newVolcmd', 'Volume command', [['', 'Keep'], ['0', 'None'], ...volumes])) : h('span'),
-			volumes.length ? line(select('volMode', 'Volume', modes), input('newVol', 'Value')) : h('span'),
+			volumes.length ? line(select('newVolcmd', 'Volume command', [['', 'Keep'], ['0', 'None'], ...volumes])) : null,
+			volumes.length ? line(select('volMode', 'Volume', modes), input('newVol', 'Value')) : null,
 			line(select('newEffect', 'Effect', [['', 'Keep'], ['none', 'None'], ...effects])),
 			line(select('paramMode', 'Parameter', modes), input('newParam', 'Value (hex, % and + decimal)')),
-		])),
+		]),
 	];
 	const text = (key: string): string => controls[key]?.value.trim() ?? '';
 	const range = (key: string, parse: (s: string) => number | undefined, name: string): findReplace.Range | undefined => {

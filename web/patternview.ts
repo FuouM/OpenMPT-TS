@@ -2,13 +2,14 @@
 // BSD-3-Clause, see LICENSE.
 // Display of a pattern and selection with the mouse. The canvas only covers the visible area; scrolling is left to the browser.
 
+import { readTokens } from 'soulwindow/runtime';
 import * as D from '../src/defs.ts';
 import { formatCell, isEmptyCell, isPcEvent, pattern as ops } from '../src/editor/index.ts';
 import { ModCommand, type Pattern } from '../src/modcommand.ts';
 import { clamp } from '../src/util.ts';
 import type { App } from './app.ts';
 import type { PlayPosition } from './audio.ts';
-import { colorToCss, attempt, fitCanvas, h } from './dom.ts';
+import { attempt, colorToCss, fitCanvas, h } from './dom.ts';
 import { effectType, volumeType } from './effecttype.ts';
 
 const { Column } = ops;
@@ -19,11 +20,9 @@ interface Metrics { x: readonly number[]; widths: readonly number[]; total: numb
 const WITH_VOLUME: Metrics = { x: [0.5, 4, 6.5, 10, 11], widths: [3, 2, 3, 1, 2], total: 14 };
 const WITHOUT_VOLUME: Metrics = { x: [0.5, 4, 6.5, 6.5, 7.5], widths: [3, 2, 0, 1, 2], total: 10.5 };
 
-const COLOR_NAMES = [
-	'bg', 'beat', 'measure', 'text', 'dim', 'note', 'instr', 'volume', 'panning', 'pitch', 'global', 'normal', 'special', 'selection', 'cursor', 'cursor-text',
-	'cursor-row', 'cursor-row-record', 'play-row', 'line', 'gutter', 'vu',
-] as const;
-type Colors = Record<typeof COLOR_NAMES[number], string>;
+/** Colours of the theme: `--trk-*` */
+type Colors = Record<'bg' | 'beat' | 'measure' | 'text' | 'dim' | 'note' | 'instr' | 'volume' | 'panning' | 'pitch' | 'global' | 'normal' | 'special' | 'selection' | 'cursor' | 'cursorText'
+	| 'cursorRow' | 'cursorRowRecord' | 'playRow' | 'line' | 'gutter' | 'vu', string>;
 
 export interface PatternViewEvents {
 	/** Opens the menu for the selection */
@@ -104,10 +103,9 @@ export class PatternView {
 
 	/** Reads the colours and font size again. */
 	updateStyle(): void {
-		const style = getComputedStyle(document.documentElement);
-		this.colors = Object.fromEntries(COLOR_NAMES.map(name => [name, style.getPropertyValue(`--pat-${name}`).trim()])) as Colors;
+		this.colors = readTokens('--trk-') as Colors;
 		const size = this.app.settings.fontSize;
-		this.font = `${size}px ${style.getPropertyValue('--mono')}`;
+		this.font = `${size}px ${readTokens('--sw-font-').mono}`;
 		const g = this.canvas.getContext('2d')!;
 		g.font = this.font;
 		this.charWidth = g.measureText('0').width;
@@ -281,11 +279,11 @@ export class PatternView {
 			}
 			if(!isOther) {
 				if(this.playing && this.playing.mode !== 'stopped' && this.playing.pattern === app.pattern && this.playing.row === row) {
-					g.fillStyle = colors['play-row'];
+					g.fillStyle = colors.playRow;
 					g.fillRect(0, y, right, rowHeight);
 				}
 				if(row === app.cursor.row && isCursorVisible) {
-					g.fillStyle = app.settings.record ? colors['cursor-row-record'] : colors['cursor-row'];
+					g.fillStyle = app.settings.record ? colors.cursorRowRecord : colors.cursorRow;
 					g.fillRect(0, y, right, rowHeight);
 				}
 			}
@@ -350,7 +348,7 @@ export class PatternView {
 		const isPc = isPcEvent(m), effect = isPc ? 'global' : effectType(m.command, m.param);
 		const show = (column: Column, s: string, color: string, isSet: boolean): void => {
 			if(!columns.widths[column]) return;
-			g.fillStyle = hasCursor && app.cursor.column === column ? colors['cursor-text'] : isSet ? color : colors.dim;
+			g.fillStyle = hasCursor && app.cursor.column === column ? colors.cursorText : isSet ? color : colors.dim;
 			g.fillText(s.replace(/\./g, '·'), left + columns.x[column] * charWidth, middle);
 		};
 		show(Column.Note, text.note, m.isNote() ? colors.note : isPc ? colors.global : colors.special, m.note !== 0);

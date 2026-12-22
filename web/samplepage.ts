@@ -2,6 +2,7 @@
 // BSD-3-Clause, see LICENSE.
 // Sample editor, based on mptrack/Ctrl_smp.cpp and mptrack/View_smp.cpp.
 
+import { fold, numericUpDown } from 'soulwindow/vanilla';
 import * as D from '../src/defs.ts';
 import {
 	autotuneSample, createOPLSample, decodeOPLPatch, DEFAULT_EXPRESSION, exportSample, EXPRESSION_HELP, type FadeLaw, generateSample, noteName, OPL_FEEDBACK_NAMES,
@@ -11,9 +12,7 @@ import {
 import type { ModSample } from '../src/sample.ts';
 import { affects, type App } from './app.ts';
 import type { Command, Commands } from './commands.ts';
-import {
-	attempt, button, checkControl, type Control, dialog, formDialog, group, h, iconButton, type MenuItem, numberControl, selectControl, showMenu, sliderControl, textControl, toast,
-} from './dom.ts';
+import { attempt, button, checkControl, type Control, dialog, field, formDialog, formRow, group, h, iconButton, menuButton, type MenuItem, numberControl, selectBox, selectControl, showMenu, sliderControl, textArea, textControl, toast, toolbar } from './dom.ts';
 import { download, pickFiles } from './files.ts';
 import type { Page, PageContext } from './pages.ts';
 import { FADE_LAW_OPTIONS } from './patterndialogs.ts';
@@ -110,16 +109,16 @@ export class SamplePage implements Page {
 			const [key] = commands.all.get(id)!.keys ?? [];
 			return button(label, () => commands.run(id), { title: key ? `${commands.all.get(id)!.label} (${key})` : undefined });
 		};
-		this.empty = h('div', { class: 'empty' }, h('p', {}, 'This sample is empty. Load a file, drop one here, or create a waveform.'),
-			h('div', { class: 'row' }, button('Load Sample…', () => { void files.importSamples({ sample: app.sample }); }, { class: 'primary' }), button('Generate…', () => commands.run('smp.generate')),
+		this.empty = h('div', { class: 'ds-empty-state' }, h('p', {}, 'This sample is empty. Load a file, drop one here, or create a waveform.'),
+			h('div', { class: 'row' }, button('Load Sample…', () => { void files.importSamples({ sample: app.sample }); }, { kind: 'primary' }), button('Generate…', () => commands.run('smp.generate')),
 				button('Draw…', () => commands.run('smp.create')), button('OPL Synth', () => attempt(() => createOPLSample(app.doc, app.sample)))));
 		this.properties = h('div', { class: 'columns sample-properties' }, ...this.controls.slice(1).map(c => c.el));
 		this.el = h('section', { class: 'page', 'aria-label': 'Samples' },
-			h('div', { class: 'toolbar' }, this.controls[0].el,
+			toolbar(this.controls[0].el,
 				h('span', { class: 'button-group' }, iconButton('add', 'New sample', () => attempt(() => app.selectSample(app.doc.insertSample()))),
 					iconButton('open', 'Load a file into this sample', () => { void files.importSamples({ sample: app.sample }); }),
 					iconButton('save', 'Export this sample', () => { void this.export(); })),
-				button('Process', e => showMenu(this.menu(), e.currentTarget as HTMLElement), { class: 'dropdown', 'aria-haspopup': 'menu' }), tool('smp.play', 'Play'),
+				menuButton('Process', () => this.menu()), tool('smp.play', 'Play'),
 				h('span', { class: 'button-group' }, tool('smp.zoomOut', 'Zoom −'), tool('smp.zoomIn', 'Zoom +'), tool('smp.fit', 'Fit')),
 				tool('smp.trim'), tool('smp.normalize'), tool('smp.amplify'), tool('smp.loop'), this.drawButton),
 			wave.el, this.empty, this.info, this.properties);
@@ -193,11 +192,13 @@ export class SamplePage implements Page {
 				check('Hold until the note ends', 'sustainNote'), check('Faster envelopes for high notes', 'keyScaleRate'), check('Vibrato', 'vibrato'), check('Tremolo', 'tremolo'),
 			]);
 		};
-		return group('OPL Synthesizer', [
+		const controls = group('OPL Synthesizer', [
 			checkControl({ label: 'Additive synthesis', get: () => patch().additive, set: v => setOPLPatch(app.doc, app.sample, { additive: v }) }),
 			sliderControl({ label: 'Feedback', min: 0, max: 7, format: v => OPL_FEEDBACK_NAMES[v], get: () => patch().feedback, set: (v, merge) => setOPLPatch(app.doc, app.sample, { feedback: v }, merge) }),
 			operator('modulator', 'Modulator'), operator('carrier', 'Carrier'),
-		], { style: 'grid-row: span 3' });
+		]);
+		controls.el.classList.add('opl');
+		return controls;
 	}
 
 	// ---------------------------------------------------------------- Commands
@@ -304,14 +305,14 @@ export class SamplePage implements Page {
 		add('downsample', 'Halve Sample Rate', 'Ctrl+G', resample(0.5));
 		add('stretch', 'Time Stretch / Pitch Shift…', '', async () => {
 			const v = await formDialog('Time Stretch / Pitch Shift', {
-				stretch: { label: 'Length (%)', type: 'number', value: 100, min: 1, max: 1000, step: 'any' }, pitch: { label: 'Pitch (semitones)', type: 'number', value: 0, min: -24, max: 24, step: 'any' },
+				stretch: { label: 'Length (%)', type: 'number', value: 100, min: 1, max: 1000, digits: 3 }, pitch: { label: 'Pitch (semitones)', type: 'number', value: 0, min: -24, max: 24, digits: 3 },
 				grain: { label: 'Grain size (frames)', type: 'number', value: Math.max(16, Math.min(1024, this.smp.nLength)), min: 16, max: 65536 },
 			}, 'Apply');
 			if(v) attempt(() => withSelection(sel => stretchSample(doc(), index(), { stretch: v.stretch / 100, pitch: 2 ** (v.pitch / 12), grainSize: v.grain }, sel)));
 		});
 		add('autotune', 'Tune Sample…', '', async () => {
 			const v = await formDialog('Tune Sample', {
-				reference: { label: 'Frequency of A-4 (Hz)', type: 'number', value: 440, min: 1, max: 2000, step: 'any' },
+				reference: { label: 'Frequency of A-4 (Hz)', type: 'number', value: 440, min: 1, max: 2000, digits: 3 },
 				note: { label: 'Note of a C in patterns', type: 'select', value: '0', options: Array.from({ length: 12 }, (_, i) => [String(i), noteName(D.NOTE_MIDDLEC + i).slice(0, 2).replace('-', '')] as const) },
 			}, 'Tune', { intro: 'The pitch of the sample is detected, and its frequency is changed to match the note.' });
 			if(!v) return;
@@ -383,22 +384,23 @@ export class SamplePage implements Page {
 	// ---------------------------------------------------------------- Dialogs
 
 	private async generate(): Promise<void> {
-		const { app } = this, preset = h('select', { 'aria-label': 'Preset' }, h('option', { value: '' }, 'Choose an example…'), ...SAMPLE_PRESETS.map(p => h('option', { value: p.expression }, p.name)));
-		const expression = h('textarea', { rows: 3, 'aria-label': 'Expression', style: 'width: 100%; font-family: var(--mono)', value: DEFAULT_EXPRESSION, spellcheck: 'false' });
-		const length = h('input', { type: 'number', min: 1, value: '44100' }), rate = h('input', { type: 'number', min: 1, value: '44100' });
-		const clipping = h('select', {}, h('option', { value: 'normalize' }, 'Normalize'), h('option', { value: 'clip' }, 'Clip'), h('option', { value: 'none' }, 'Overflow'));
+		const { app } = this, preset = selectBox([['', 'Choose an example…'], ...SAMPLE_PRESETS.map(p => [p.expression, p.name] as const)]);
+		const expression = textArea({ rows: 3, 'aria-label': 'Expression', class: 'expression', value: DEFAULT_EXPRESSION });
+		const length = numericUpDown({ min: 1, value: 44100 }), rate = numericUpDown({ min: 1, value: 44100 });
+		const clipping = selectBox([['normalize', 'Normalize'], ['clip', 'Clip'], ['none', 'Overflow']]);
 		preset.addEventListener('change', () => { if(preset.value) expression.value = preset.value; });
+		const functions = fold({ title: 'Functions', open: false });
+		functions.body.append(h('ul', {}, ...EXPRESSION_HELP.map(e => h('li', {}, h('code', {}, e.name), ` – ${e.description}`))));
 		const result = await dialog('Generate Waveform', [
-			h('div', { class: 'form-row' }, h('span', {}, 'Examples'), preset), expression,
-			h('div', { class: 'form-line' }, h('label', { class: 'field' }, h('span', {}, 'Length (frames)'), length), h('label', { class: 'field' }, h('span', {}, 'Rate (Hz)'), rate), h('label', { class: 'field' }, h('span', {}, 'Too loud values'), clipping)),
-			h('details', { style: 'margin-top: 10px' }, h('summary', {}, 'Functions'), h('ul', {}, ...EXPRESSION_HELP.map(e => h('li', {}, h('code', {}, e.name), ` – ${e.description}`)))),
+			formRow('Examples', preset), expression,
+			h('div', { class: 'form-line' }, field('Length (frames)', length), field('Rate (Hz)', rate), field('Too loud values', clipping)),
+			functions.root,
 		], [{ label: 'Cancel', value: false }, { label: 'Generate', value: true, kind: 'primary' }], { check: ok => {
 			if(!ok) return null;
-			if(!(Number(length.value) >= 1) || !(Number(rate.value) >= 1)) return 'Enter the length and rate.';
 			return checkExpression(expression.value);
 		} });
 		if(!result) return;
-		attempt(() => generateSample(app.doc, app.sample, { expression: expression.value, length: Number(length.value), rate: Number(rate.value), clipping: clipping.value as 'normalize' | 'clip' | 'none' }));
+		attempt(() => generateSample(app.doc, app.sample, { expression: expression.value, length: length.value, rate: rate.value, clipping: clipping.value as 'normalize' | 'clip' | 'none' }));
 		this.wave.reset();
 	}
 

@@ -2,6 +2,7 @@
 // BSD-3-Clause, see LICENSE.
 // Lists of everything in the song (upstream: mptrack/View_tre.cpp).
 
+import { fold, listBox } from 'soulwindow/vanilla';
 import { affects, type App } from './app.ts';
 import { attempt, h, type IconName, iconButton, type MenuItem, showMenu } from './dom.ts';
 
@@ -96,56 +97,36 @@ export class Sidebar {
 	}
 
 	private addSection(app: App, section: Section): void {
-		const list = h('div', { role: 'listbox', class: 'side-list', tabindex: '0', 'aria-label': section.title }), count = h('small');
-		const el = h('details', { open: true, class: `side-section ${section.title.toLowerCase()}` },
-			h('summary', {}, section.title, count, h('span', { class: 'side-actions' }, ...section.actions.map(a => iconButton(a.icon, a.label, e => {
+		const count = h('small'), select = (value: string): void => {
+			attempt(() => section.select(Number(value)));
+			update();
+		};
+		const list = listBox({
+			plain: true, class: 'side-list', ariaLabel: section.title, onSelect: select, onActivate: value => section.open(Number(value)),
+			onContextMenu: (value, e) => {
 				e.preventDefault();
-				a.run();
-			})))), list);
-		this.el.append(el);
-		let shown = '', items: Entry[] = [];
-		const at = (target: EventTarget | null): Entry | undefined => items[[...list.children].indexOf((target as HTMLElement).closest('[role=option]')!)];
+				const rect = list.getBoundingClientRect();
+				showMenu(section.menu(Number(value)), e.button === 2 ? { x: e.clientX, y: e.clientY } : { x: rect.left + 20, y: rect.top + 20 });
+			},
+		});
+		const { root, body } = fold({ title: h('span', {}, section.title, ' ', count), class: `side-section ${section.title.toLowerCase()}`, actions: section.actions.map(a => iconButton(a.icon, a.label, a.run)) });
+		body.append(list);
+		this.el.append(root);
+		let shown = '';
 		const update = (): void => {
-			items = section.entries();
-			const key = JSON.stringify(items), current = section.current();
+			const items = section.entries(), key = JSON.stringify(items);
 			if(key !== shown) {
 				shown = key;
 				count.textContent = String(items.length);
-				list.replaceChildren(...items.map(e => h('div', { role: 'option', id: `${section.title}-${e.index}`, class: e.dim ? 'dim' : '' }, h('b', {}, e.label), h('span', {}, e.name))));
+				list.setItems(items.map(e => ({ value: String(e.index), index: e.label, label: e.name, dim: e.dim })));
 			}
-			const old = list.querySelector('[aria-selected=true]'), selected = list.children[items.findIndex(e => e.index === current)] as HTMLElement | undefined;
-			if(old === selected) return;
-			old?.setAttribute('aria-selected', 'false');
-			selected?.setAttribute('aria-selected', 'true');
-			if(!selected) return;
-			list.setAttribute('aria-activedescendant', selected.id);
-			if(selected.offsetTop < list.scrollTop) list.scrollTop = selected.offsetTop;
-			else if(selected.offsetTop + selected.offsetHeight > list.scrollTop + list.clientHeight) list.scrollTop = selected.offsetTop + selected.offsetHeight - list.clientHeight;
+			list.set(String(section.current()));
 		};
 		this.updates.push(update);
+		// The lists of samples and instruments are a selection for the editor that is open, even if the item was selected before.
 		list.addEventListener('click', e => {
-			const item = at(e.target);
-			if(!item) return;
-			attempt(() => section.select(item.index));
-			// The other lists of samples and instruments are a selection for the editor that is open.
-			if((app.page === 'samples' && section.title === 'Instruments') || (app.page === 'instruments' && section.title === 'Samples')) section.open(item.index);
-		});
-		list.addEventListener('dblclick', e => { if(at(e.target)) section.open(at(e.target)!.index); });
-		list.addEventListener('contextmenu', e => {
-			e.preventDefault();
-			const item = at(e.target) ?? items.find(i => i.index === section.current());
-			if(!item) return;
-			const rect = list.getBoundingClientRect();
-			showMenu(section.menu(item.index), e.button === 2 ? { x: e.clientX, y: e.clientY } : { x: rect.left + 20, y: rect.top + 20 });
-		});
-		list.addEventListener('keydown', e => {
-			const index = items.findIndex(i => i.index === section.current());
-			const move = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: items.length - 1 }[e.key];
-			if(move === undefined && e.key !== 'Enter') return;
-			e.preventDefault();
-			e.stopPropagation();
-			if(e.key === 'Enter') section.open(section.current());
-			else if(items[move!]) attempt(() => section.select(items[move!].index));
+			if(!(e.target as HTMLElement).closest('[role=option]')) return;
+			if((app.page === 'samples' && section.title === 'Instruments') || (app.page === 'instruments' && section.title === 'Samples')) section.open(section.current());
 		});
 	}
 }

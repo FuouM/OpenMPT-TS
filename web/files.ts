@@ -2,6 +2,7 @@
 // BSD-3-Clause, see LICENSE.
 // Opening, saving and exporting files.
 
+import { progressBar } from 'soulwindow/vanilla';
 import { EditError, exportMidi, importInstrument, importSample, isInstrumentFile, type NewSongType, normalizeAudio, readInstrumentFile, readSampleFile, renderableParts, type RenderOptions, SongDocument, SongRenderer } from '../src/editor/index.ts';
 import { encodeWav, type SaveFormat } from '../src/index.ts';
 import type { App } from './app.ts';
@@ -47,22 +48,22 @@ export function pickFiles({ multiple = false, accept }: { multiple?: boolean; ac
 
 /** Shows the progress of an operation that is done in steps. `step` returns the completed part, or null when it is finished. Returns false if it was cancelled. */
 async function withProgress(title: string, step: () => number | null): Promise<boolean> {
-	const bar = h('progress', { max: 1, 'aria-label': title }), text = h('p', { 'aria-live': 'off' }, '0%');
+	const bar = progressBar({ value: 0, ariaLabel: title }), text = h('p', { 'aria-live': 'off' }, '0%'), finished = new AbortController();
 	let cancelled = false;
-	const closed = dialog(title, [bar, text], [{ label: 'Cancel', value: true }]).then(() => { cancelled = true; });
+	const closed = dialog(title, [bar, text], [{ label: 'Cancel', value: true }], { signal: finished.signal }).then(() => { cancelled = true; });
 	try {
 		for(let last = performance.now(); !cancelled;) {
 			const part = step();
 			if(part === null) return true;
 			if(performance.now() - last < 40) continue;
-			bar.value = part;
+			bar.set(part);
 			text.textContent = `${Math.min(100, Math.round(part * 100))}%`;
 			await new Promise(resolve => setTimeout(resolve));
 			last = performance.now();
 		}
 		return false;
 	} finally {
-		bar.closest('dialog')?.close();
+		finished.abort();
 		await closed;
 	}
 }

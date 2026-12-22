@@ -15,10 +15,8 @@ import { clamp } from '../src/util.ts';
 import { Playback, type PlayOptions } from './audio.ts';
 
 export type PageId = 'pattern' | 'samples' | 'instruments' | 'general' | 'plugins' | 'comments';
-export type Theme = 'auto' | 'dark' | 'light';
 
 export interface Settings {
-	theme: Theme;
 	octave: number;
 	/** Number of rows that the cursor moves after entering a note */
 	step: number;
@@ -51,7 +49,7 @@ export interface Settings {
 	split: SplitKeyboard;
 }
 const DEFAULT_SETTINGS: Settings = {
-	theme: 'auto', octave: 4, step: 1, record: true, follow: true, repeat: true, volume: 80, layout: 'rows', noteNames: 'sharp', hexVolume: false,
+	octave: 4, step: 1, record: true, follow: true, repeat: true, volume: 80, layout: 'rows', noteNames: 'sharp', hexVolume: false,
 	defaultVolume: false, continuousScroll: false, recordNoteOff: false, recordDelay: true, previewNotes: true, fontSize: 13, interpolation: 'sinc',
 	stereoSeparation: 100, sidebar: true, midiVelocity: true, midi: false, keys: {}, chords: defaultChords(), split: defaultSplit(),
 };

@@ -12,7 +12,7 @@ import { clamp } from '../src/util.ts';
 import { affects, type App } from './app.ts';
 import type { PlayPosition } from './audio.ts';
 import type { Command, Commands } from './commands.ts';
-import { attempt, button, colorToCss, type Control, cssToColor, dialog, formDialog, h, iconButton, type MenuItem, newId, newMergeKey, numberControl, selectControl, showMenu, toast } from './dom.ts';
+import { attempt, button, colorToCss, type Control, cssToColor, dialog, field, formDialog, formRow, h, iconButton, menuButton, type MenuItem, newMergeKey, numberControl, selectBox, selectControl, showMenu, slider, toast, toolbar } from './dom.ts';
 import { OrderList } from './orderlist.ts';
 import { amplifyDialog, findDialog, findNext, goToDialog, paramText, patternPropertiesDialog, type Search, transposeDialog } from './patterndialogs.ts';
 import { PatternView } from './patternview.ts';
@@ -59,12 +59,12 @@ export class PatternPage {
 			numberControl({ label: 'Step', min: 0, max: 64, get: () => app.settings.step, set: v => app.set({ step: Math.round(v) }), title: 'Rows that the cursor moves down after entering a note' }),
 		];
 		this.el = h('section', { class: 'page pattern-page', 'aria-label': 'Patterns' },
-			h('div', { class: 'toolbar' }, ...this.controls.map(c => c.el),
+			toolbar(...this.controls.map(c => c.el),
 				h('span', { class: 'button-group' },
 					iconButton('add', 'Insert a new pattern after the current order', () => attempt(() => this.orders.insertNewPattern())),
 					iconButton('copy', 'Duplicate the pattern', () => attempt(() => this.orders.duplicate()))),
 				button('Properties…', () => { void patternPropertiesDialog(app); }, { title: 'Name, number of rows and time signature' }),
-				button('Edit', e => showMenu(this.menu(), e.currentTarget as HTMLElement), { 'aria-haspopup': 'menu', class: 'dropdown' })),
+				menuButton('Edit', () => this.menu())),
 			this.orders.el, this.view.el, this.effectBar);
 
 		app.on('document', () => {
@@ -169,44 +169,40 @@ export class PatternPage {
 		const volumes = VOLUME_COMMANDS.filter(c => c.formats & type), effects = effectsOf(type);
 		const effect = findEffect(type, m.command, m.param), effectIndex = effect ? effects.indexOf(effect) : -1;
 		const [min, max] = effect ? effectSliderRange(snd, effect) : [0, 255];
-		const output = h('output', { class: 'param' }, m.command ? paramText(m.param) : '');
-		const volumeOutput = h('output', {}, m.volcmd && !isPc ? String(m.vol) : '');
 		const select = (label: string, options: readonly (readonly [number, string])[], value: number, change: (v: number) => void): HTMLElement => {
-			const el = h('select', { 'aria-label': label, disabled: isPc, onchange: () => change(Number(el.value)) }, ...options.map(([v, text]) => h('option', { value: String(v) }, text)));
+			const el = selectBox(options.map(([v, text]) => [String(v), text] as const), { 'aria-label': label, disabled: isPc, onchange: () => change(Number(el.value)) });
 			el.value = String(value);
 			return el;
 		};
-		effectBar.replaceChildren(...[
-			volumes.length ? h('span', { class: 'field' }, h('span', {}, 'Volume column'),
+		const volumeField = volumes.length ? field('Volume column', h('span', { class: 'command' },
 				select('Volume command', [[0, 'None'], ...volumes.map(c => [c.volcmd, volumeCommandName(type, c)] as const)], isPc ? 0 : m.volcmd, v => write('Volume Entry', cell => {
 					cell.setVolume(v, v ? Math.min(v === D.VOLCMD_VOLUME && !cell.volcmd ? 64 : cell.vol, volumeSliderMax(type, v)) : 0);
 				})),
-				h('input', {
-					type: 'range', 'aria-label': 'Volume parameter', min: 0, max: volumeSliderMax(type, m.volcmd), value: String(volumeParamToSlider(type, m.volcmd, m.vol)), disabled: isPc || !m.volcmd,
+				slider({
+					'aria-label': 'Volume parameter', min: 0, max: volumeSliderMax(type, m.volcmd), value: String(volumeParamToSlider(type, m.volcmd, m.vol)), disabled: isPc || !m.volcmd,
 					oninput: (e: Event) => {
 						const vol = sliderToVolumeParam(type, m.volcmd, Number((e.target as HTMLInputElement).value));
 						write('Volume Entry', cell => cell.setVolume(m.volcmd, vol), merge);
-						volumeOutput.textContent = String(vol);
+						volumeField!.setValue(String(vol));
 					},
-				}), volumeOutput) : null,
-			h('span', { class: 'field' }, h('span', {}, 'Effect'),
+				})), m.volcmd && !isPc ? String(m.vol) : '') : null;
+		const effectField = field('Effect', h('span', { class: 'command' },
 				select('Effect', [[-1, 'None'], ...effects.map((e, i) => [i, effectName(type, e)] as const)], isPc ? -1 : effectIndex, v => write('Effect Entry', cell => {
 					if(v < 0) cell.setEffect(0, 0);
 					else cell.setEffect(effects[v].command, fitEffectParam(effects[v], cell.param));
 				})),
-				h('input', {
-					type: 'range', 'aria-label': 'Effect parameter', min, max, value: String(effect ? effectParamToSlider(type, effect, m.param) : 0), disabled: isPc || !effect,
+				slider({
+					'aria-label': 'Effect parameter', min, max, value: String(effect ? effectParamToSlider(type, effect, m.param) : 0), disabled: isPc || !effect,
 					oninput: (e: Event) => {
 						const param = sliderToEffectParam(type, effect!, Number((e.target as HTMLInputElement).value));
 						write('Effect Entry', cell => { cell.param = param; }, `${merge}e`);
-						output.textContent = paramText(param);
+						effectField.setValue(paramText(param));
 						info.textContent = this.describeCell();
 					},
 					onchange: () => app.doc.history.endMerge(),
-				}), output),
-		].filter(el => el !== null));
+				})), m.command ? paramText(m.param) : '');
 		const info = h('span', { id: 'cell-info', class: 'cell-info', 'aria-live': 'polite' }, this.describeCell());
-		effectBar.append(info);
+		effectBar.replaceChildren(...(volumeField ? [volumeField] : []), effectField, info);
 		if(focused >= 0) ([...effectBar.querySelectorAll('select, input')][focused] as HTMLElement | undefined)?.focus();
 	}
 
@@ -531,9 +527,9 @@ export class PatternPage {
 		];
 	}
 	private async colorChannel(channel: number): Promise<void> {
-		const { app } = this, { color } = app.snd.ChnSettings[channel], id = newId();
-		const input = h('input', { type: 'color', id, value: color === undefined ? '#4090c0' : colorToCss(color) });
-		const result = await dialog(`Channel ${channel + 1}`, [h('div', { class: 'form-row' }, h('label', { for: id }, 'Colour'), input)],
+		const { app } = this, { color } = app.snd.ChnSettings[channel];
+		const input = h('input', { type: 'color', class: 'sw-color', value: color === undefined ? '#4090c0' : colorToCss(color) });
+		const result = await dialog(`Channel ${channel + 1}`, [formRow('Colour', input)],
 			[...(color === undefined ? [] : [{ label: 'Remove', value: 'remove', kind: 'danger' as const }]), { label: 'Cancel', value: '' }, { label: 'Apply', value: 'apply', kind: 'primary' }]);
 		if(result) attempt(() => app.doc.setChannelProperties(channel, { color: result === 'apply' ? cssToColor(input.value) : null }));
 	}

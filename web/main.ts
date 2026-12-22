@@ -2,14 +2,16 @@
 // BSD-3-Clause, see LICENSE.
 // Main window: menus, playback controls and pages.
 
+import { createSoulWindow, type LayoutPref } from 'soulwindow/runtime';
+import { appBar as createAppBar, bottomNav as createBottomNav, icon as createIcon, levelMeter, menuBar as createMenuBar, subTabs } from 'soulwindow/vanilla';
 import * as D from '../src/defs.ts';
 import { cleanupSong, CLEANUP_PRESETS, renderToSample, SongDocument } from '../src/editor/index.ts';
 import { AdjustMode } from '../src/length.ts';
-import { App, type PageId, type Settings, type Theme } from './app.ts';
+import { App, type PageId, type Settings } from './app.ts';
 import { Autosave } from './autosave.ts';
 import { chordDialog, splitDialog } from './chorddialog.ts';
 import { type Command, Commands } from './commands.ts';
-import { alertDialog, attempt, button, formDialog, h, iconButton, type MenuItem, showMenu, toast } from './dom.ts';
+import { alertDialog, attempt, formDialog, h, iconButton, type MenuItem, menuItems, OVERLAYS, slider, toast } from './dom.ts';
 import { Files, SONG_TYPES } from './files.ts';
 import { keyDialog, showKeys } from './keydialog.ts';
 import { MidiInput } from './midi.ts';
@@ -17,8 +19,10 @@ import { PAGES } from './pages.ts';
 import { PatternPage } from './patternpage.ts';
 import { Sidebar } from './sidebar.ts';
 import { behaviourDialog, macroDialog, swingDialog } from './songdialogs.ts';
+import { SOULWINDOW } from './theme.ts';
 import { tuningDialog } from './tuningdialog.ts';
 
+const soul = createSoulWindow(SOULWINDOW);
 const app = new App(), commands = new Commands(app.keys), files = new Files(app), midi = new MidiInput();
 const pattern = new PatternPage(app, commands);
 const otherPages = PAGES.map(({ id, label, create }) => ({ id, label, page: create({ app, commands, files }) }));
@@ -69,7 +73,7 @@ add('Playback', 'play.octaveDown', 'Octave Down', 'Num/', () => app.set({ octave
 const PAGE_KEYS: Readonly<Record<PageId, string>> = { general: 'Alt+G', pattern: 'Alt+P', samples: 'Alt+S', instruments: 'Alt+N', plugins: 'Alt+L', comments: 'Alt+C' };
 for(const [id, label] of pageList) add('View', `view.${id}`, label, PAGE_KEYS[id], () => app.show(id), { checked: () => app.page === id, global: true });
 add('View', 'view.sidebar', 'Song Contents', 'Alt+B', toggle('sidebar'), { checked: () => settings.sidebar });
-add('View', 'view.menu', 'Go to Menu Bar', 'Alt+M', () => menuBar.querySelector('button')?.focus());
+add('View', 'view.menu', 'Go to Menu Bar', 'Alt+M', () => menuBar.querySelector<HTMLElement>('.daw-menu-btn')?.focus());
 add('View', 'view.settings', 'Settings…', 'Ctrl+,', () => settingsDialog());
 add('View', 'view.keys', 'Change Keyboard Shortcuts…', '', () => keyDialog(app));
 add('Edit', 'edit.chords', 'Chord Editor…', '', () => chordDialog(app));
@@ -121,8 +125,11 @@ async function cleanup(): Promise<void> {
 }
 
 async function settingsDialog(): Promise<void> {
+	const { PRESETS } = soul.kit, accent = soul.accent();
 	const v = await formDialog('Settings', {
-		theme: { label: 'Colours', type: 'select', value: settings.theme, options: [['auto', 'As in the system'], ['dark', 'Dark'], ['light', 'Light']] },
+		theme: { label: 'Theme', type: 'select', value: soul.themePref(), options: [['system', 'As in the system'], ...Object.entries(soul.themes).map(([id, { label }]) => [id, label] as const)] },
+		accent: { label: 'Accent colour', type: 'select', value: accent, options: [...PRESETS.map(({ id, label }) => [id, label] as const), ...(PRESETS.some(({ id }) => id === accent) ? [] : [[accent, accent] as const])] },
+		display: { label: 'Layout', type: 'select', value: soul.layoutPref(), options: [['auto', 'Automatic'], ['desktop', 'Desktop'], ['mobile', 'Phone'], ['mobile-dense', 'Phone, compact']] },
 		fontSize: { label: 'Pattern font size', type: 'number', value: settings.fontSize, min: 9, max: 24 },
 		layout: { label: 'Note keys', type: 'select', value: settings.layout, options: [['rows', 'One octave per row of keys (OpenMPT)'], ['piano', 'Like a piano (other trackers)']] },
 		noteNames: { label: 'Black keys', type: 'select', value: settings.noteNames, options: [['sharp', 'Sharp (C#)'], ['flat', 'Flat (Db)']] },
@@ -136,7 +143,12 @@ async function settingsDialog(): Promise<void> {
 		recordDelay: { label: 'Record the exact time with note delays', type: 'checkbox', value: settings.recordDelay },
 		midiVelocity: { label: 'Record the velocity of MIDI keys', type: 'checkbox', value: settings.midiVelocity },
 	}, 'Apply');
-	if(v) app.set({ ...v, fontSize: Math.round(v.fontSize) } as Partial<Settings>);
+	if(!v) return;
+	const { theme, accent: newAccent, display, ...rest } = v;
+	soul.setTheme(theme);
+	soul.setAccent(newAccent);
+	soul.setLayout(display as LayoutPref);
+	app.set({ ...rest, fontSize: Math.round(v.fontSize) } as Partial<Settings>);
 }
 
 // ---------------------------------------------------------------- Menu bar
@@ -155,26 +167,12 @@ const MENUS: Readonly<Record<string, () => MenuItem[]>> = {
 	Song: () => commands.menu('song.macros', 'song.tunings', 'song.swing', 'song.behaviour', '-', 'song.convert', 'song.cleanup', 'song.split', 'song.renderPattern', '-', 'song.length'),
 	Help: () => commands.menu('help.keys', 'help.about'),
 };
-const menuBar = h('div', { class: 'menu-bar', role: 'menubar', 'aria-label': 'Menu' });
-function openMenu(index: number): void {
-	const names = Object.keys(MENUS), name = names[(index + names.length) % names.length], el = menuBar.children[names.indexOf(name)] as HTMLElement;
-	el.focus();
-	el.setAttribute('aria-expanded', 'true');
-	showMenu(MENUS[name](), el, { onSide: direction => openMenu(names.indexOf(name) + direction), onClose: () => el.setAttribute('aria-expanded', 'false') });
-}
-Object.keys(MENUS).forEach((name, i) => menuBar.append(h('button', {
-	type: 'button', role: 'menuitem', 'aria-haspopup': 'menu', 'aria-expanded': 'false', tabindex: i ? '-1' : '0', onclick: () => openMenu(i),
-	onpointerenter: () => { if(menuBar.querySelector('[aria-expanded=true]')) openMenu(i); },
-	onkeydown: (e: KeyboardEvent) => {
-		const buttons = [...menuBar.children] as HTMLElement[];
-		if(e.key === 'ArrowRight' || e.key === 'ArrowLeft') buttons[(i + (e.key === 'ArrowRight' ? 1 : buttons.length - 1)) % buttons.length].focus();
-		else if(e.key === 'ArrowDown') openMenu(i);
-		else if(e.key === 'Escape') pattern.focus();
-		else return;
-		e.preventDefault();
-		e.stopPropagation();
-	},
-}, name)));
+const title = h('span', { class: 'daw-doc-path' });
+const themeButton = iconButton('theme', 'Next theme', () => soul.cycleTheme());
+const menuBar = createMenuBar({
+	ariaLabel: 'Menu', menus: Object.entries(MENUS).map(([label, items]) => ({ label, items: () => menuItems(items()) })),
+	brand: h('span', { class: 'daw-brand sw-desktop-only' }, h('img', { class: 'daw-brand-icon', src: 'icon.svg', alt: '' }), 'OpenMPT-TS'), right: [h('span', { class: 'daw-doc-title sw-desktop-only' }, title), themeButton],
+});
 
 // ---------------------------------------------------------------- Playback controls
 
@@ -189,69 +187,58 @@ function keyTitle<E extends HTMLElement>(el: E, id: string, label: string, isNam
 	setTitle(el, id, label, isName);
 	return el;
 }
-const press = (id: string, icon: Parameters<typeof iconButton>[0], label: string): HTMLButtonElement => keyTitle(iconButton(icon, label, () => commands.run(id)), id, label);
-const playButton = press('play.toggle', 'play', 'Play'), toggles = [
-	['repeat', press('play.repeat', 'repeat', 'Repeat the song')], ['follow', press('play.follow', 'follow', 'Follow the song')], ['record', press('play.record', 'record', 'Enter notes in the pattern')],
+const press = (id: string, icon: string, label: string, kind = ''): HTMLButtonElement =>
+	keyTitle(h('button', { type: 'button', class: `daw-tbtn ${kind}`, onclick: () => commands.run(id) }, createIcon(icon)), id, label);
+const playButton = press('play.toggle', 'play-fill', 'Play', 'daw-tbtn-play'), toggles = [
+	['repeat', press('play.repeat', 'repeat', 'Repeat the song')], ['follow', press('play.follow', 'arrow-bar-down', 'Follow the song')], ['record', press('play.record', 'record-fill', 'Enter notes in the pattern', 'daw-tbtn-record')],
 ] as const;
-const volume = h('input', { type: 'range', min: 0, max: 100, 'aria-label': 'Master volume', title: 'Master volume', oninput: () => app.set({ volume: Number(volume.value) }) });
-const meter = [0, 1].map(() => h('i')), field = (label: string): HTMLElement => h('b', { 'data-label': label });
-const position = { order: field('Ord'), pattern: field('Pat'), row: field('Row'), tempo: field('BPM'), speed: field('Spd'), time: field('Time') };
-const transport = h('div', { class: 'transport', role: 'toolbar', 'aria-label': 'Playback' },
-	playButton, press('play.pattern', 'playPattern', 'Play the pattern repeatedly'), press('play.stop', 'stop', 'Stop'), ...toggles.map(t => t[1]),
-	h('div', { class: 'position', 'aria-label': 'Position' }, ...Object.values(position)),
-	h('div', { class: 'master' }, volume, h('div', { class: 'meter', 'aria-hidden': 'true' }, ...meter)));
-
-const title = h('span', { class: 'song-title' }), themeButton = iconButton('theme', 'Switch between dark and light colours', () => app.set({ theme: isDark() ? 'light' : 'dark' }));
-const sidebarButton = keyTitle(iconButton('menu', 'Song contents', () => {
-	if(isNarrow.matches) document.body.classList.toggle('show-sidebar');
+const volume = slider({ min: 0, max: 100, 'aria-label': 'Master volume', title: 'Master volume', oninput: () => app.set({ volume: Number(volume.value) }) });
+const meters = [0, 1].map(() => levelMeter({ orientation: 'horizontal', decorative: true }));
+const positionField = (label: string): HTMLElement => h('b', { 'data-label': label });
+const position = { order: positionField('ORD'), pattern: positionField('PAT'), row: positionField('ROW'), tempo: positionField('BPM'), speed: positionField('SPD'), time: positionField('TIME') };
+/** Shows the list of samples and other parts of the song, which covers a part of the page on phones. */
+function toggleSidebar(): void {
+	if(soul.isMobile()) document.body.classList.toggle('show-sidebar');
 	else commands.run('view.sidebar');
-}), 'view.sidebar', 'Song contents');
-const header = h('header', {}, sidebarButton, h('span', { class: 'app-name' }, 'OpenMPT-TS'), menuBar, title,
-	button('Open', () => commands.run('file.open'), { class: 'open-button' }), themeButton);
+}
+const transport = h('div', { class: 'daw-transport', role: 'toolbar', 'aria-label': 'Playback' },
+	keyTitle(h('button', { type: 'button', class: 'daw-tbtn sw-desktop-only', onclick: toggleSidebar }, createIcon('layout-sidebar')), 'view.sidebar', 'Song contents'),
+	h('div', { class: 'daw-transport-group' }, playButton, press('play.pattern', 'skip-start-fill', 'Play the pattern repeatedly'), press('play.stop', 'stop-fill', 'Stop')),
+	h('div', { class: 'daw-transport-group' }, ...toggles.map(t => t[1])),
+	h('div', { class: 'daw-lcd', role: 'group', 'aria-label': 'Position' }, h('div', { class: 'daw-lcd-glass' }, ...Object.values(position))),
+	h('span', { class: 'daw-transport-spacer' }),
+	h('div', { class: 'master' }, volume, h('div', { class: 'daw-meter-pair daw-meter-pair--horizontal' }, ...meters)));
 
-const tabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Pages' }, ...pageList.map(([id, label]) => keyTitle(h('button', {
-	type: 'button', role: 'tab', id: `tab-${id}`, onclick: () => app.show(id),
-	onkeydown: (e: KeyboardEvent) => {
-		const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key], index = pageList.findIndex(p => p[0] === id);
-		if(!step) return;
-		e.preventDefault();
-		e.stopPropagation();
-		const next = pageList[(index + step + pageList.length) % pageList.length][0];
-		app.show(next);
-		document.getElementById(`tab-${next}`)!.focus();
-	},
-}, label), `view.${id}`, label, false)));
+const appBar = createAppBar({ class: 'sw-mobile-only', leading: [iconButton('menu', 'Song contents', toggleSidebar)], actions: [iconButton('open', 'Open a song', () => commands.run('file.open')), iconButton('save', 'Save the song', () => commands.run('file.save'))] });
+const PAGE_ICONS: Readonly<Record<PageId, string>> = { pattern: 'grid-3x3', samples: 'soundwave', instruments: 'music-note-beamed', general: 'sliders', plugins: 'plug', comments: 'chat-left-text' };
+const tabs = subTabs({ class: 'sw-desktop-only', ariaLabel: 'Pages', activeTab: app.page, tabs: pageList.map(([id, label]) => ({ id, label, icon: PAGE_ICONS[id] })), onSwitch: id => app.show(id) });
+tabs.querySelectorAll<HTMLElement>('[role=tab]').forEach((el, i) => keyTitle(el, `view.${pageList[i][0]}`, pageList[i][1], false));
+const bottomNav = createBottomNav({ class: 'sw-mobile-only', ariaLabel: 'Pages', value: app.page, items: pageList.map(([value, text]) => ({ value, text, icon: PAGE_ICONS[value] })), onChange: id => app.show(id) });
 const pages = new Map<PageId, HTMLElement>([['pattern', pattern.el], ...otherPages.map(p => [p.id, p.page.el] as const)]);
 const main = h('main', {}, ...pages.values());
-const statusText = { format: h('span'), info: h('span'), load: h('span') };
-const status = h('footer', {}, ...Object.values(statusText));
+const statusText = { format: h('span', { class: 'daw-status-cell' }), info: h('span', { class: 'daw-status-cell daw-status-cell--grow' }), load: h('span', { class: 'daw-status-cell' }) };
+const status = h('footer', { class: 'daw-statusbar sw-desktop-only' }, ...Object.values(statusText));
 const sidebar = new Sidebar(app, () => { void files.importSamples(); }, () => { void files.importSamples(); });
-document.body.append(header, transport, h('div', { class: 'workspace' }, sidebar.el, h('div', { class: 'content' }, tabs, main)), status);
+document.body.append(appBar, menuBar, transport, h('div', { class: 'workspace' }, sidebar.el, h('div', { class: 'content' }, tabs, main)), status, bottomNav);
 
 // ---------------------------------------------------------------- Display
 
-const isNarrow = matchMedia('(max-width: 719px)'), systemTheme = matchMedia('(prefers-color-scheme: dark)');
-const isDark = (): boolean => (settings.theme === 'auto' ? systemTheme.matches : settings.theme === 'dark');
 function timeText(seconds: number, tenths = false): string {
 	const s = Math.max(0, tenths ? Math.round(seconds * 10) / 10 : Math.floor(seconds));
 	return `${Math.floor(s / 60)}:${(s % 60).toFixed(tenths ? 1 : 0).padStart(tenths ? 4 : 2, '0')}`;
 }
-let shownTheme: Theme | null = null;
 function updateSettings(): void {
-	const theme = isDark() ? 'dark' : 'light';
-	if(theme !== shownTheme) {
-		shownTheme = theme;
-		document.documentElement.dataset.theme = theme;
-		pattern.view.updateStyle();
-		for(const { page } of otherPages) page.restyle?.();
+	for(const [key, el] of toggles) {
+		el.classList.toggle('daw-on', settings[key]);
+		el.setAttribute('aria-pressed', String(settings[key]));
 	}
-	for(const [key, el] of toggles) el.setAttribute('aria-pressed', String(settings[key]));
 	volume.value = String(settings.volume);
 	document.body.classList.toggle('no-sidebar', !settings.sidebar);
 }
 function updateTitle(): void {
 	const { doc } = app;
 	title.textContent = `${doc.modified ? '• ' : ''}${app.title}`;
+	appBar.setTitle(title.textContent);
 	title.title = `${files.fullName}${doc.modified ? ' (changed)' : ''}`;
 	document.title = `${doc.modified ? '• ' : ''}${app.title} – OpenMPT-TS`;
 	statusText.format.textContent = `${doc.formatName}, ${app.snd.GetNumChannels()} channels`;
@@ -266,12 +253,9 @@ function updateLength(delay = 600): void {
 	}, delay);
 }
 function updatePage(): void {
-	for(const [id, el] of pages) {
-		el.hidden = id !== app.page;
-		const tab = document.getElementById(`tab-${id}`)!;
-		tab.setAttribute('aria-selected', String(id === app.page));
-		tab.tabIndex = id === app.page ? 0 : -1;
-	}
+	for(const [id, el] of pages) el.hidden = id !== app.page;
+	tabs.set(app.page);
+	bottomNav.set(app.page);
 	document.body.classList.remove('show-sidebar');
 }
 
@@ -298,8 +282,7 @@ function animate(): void {
 		levels[c] = Math.max(peaks[c], levels[c] * 0.92 - 0.002, 0);
 		// 48 dB range
 		const level = Math.max(0, 1 + Math.log10(Math.max(levels[c], 1e-6)) / 2.4);
-		meter[c].style.transform = `scaleX(${Math.min(level, 1).toFixed(3)})`;
-		meter[c].classList.toggle('clip', levels[c] > 1);
+		meters[c].set({ level: Math.min(level, 1), clipped: levels[c] > 1 });
 	}
 	setText(statusText.load, pos ? `${pos.voices} voice${pos.voices === 1 ? '' : 's'}, CPU ${Math.round(playback.load * 100)}%` : '');
 	if(isPlaying !== wasPlaying) document.body.classList.toggle('playing', isPlaying);
@@ -327,9 +310,12 @@ app.onShow = updatePage;
 const updatePlayButton = (): void => setTitle(playButton, 'play.toggle', playback.isPlaying ? 'Stop' : 'Play');
 app.on('playback', () => {
 	updatePlayButton();
-	playButton.classList.toggle('active', playback.isPlaying);
+	playButton.classList.toggle('daw-on', playback.isPlaying);
 });
-systemTheme.addEventListener('change', updateSettings);
+soul.subscribe(() => {
+	pattern.view.updateStyle();
+	for(const { page } of otherPages) page.restyle?.();
+});
 playback.onError = message => toast(message, 'error');
 midi.onNote = (id, note, vol) => {
 	const velocity = settings.midiVelocity ? vol : undefined;
@@ -341,7 +327,7 @@ midi.onRelease = id => pattern.releaseNote(id);
 const TEXT_INPUTS = 'input:not([type=checkbox], [type=range]), textarea, select, [contenteditable]';
 document.addEventListener('keydown', e => {
 	const target = e.target as HTMLElement, inText = target.matches(TEXT_INPUTS);
-	if(document.querySelector('dialog[open], .menu')) return;
+	if(document.querySelector(OVERLAYS)) return;
 	// Controls use these keys themselves.
 	if(!inText && target.matches('button, summary, a, input, [role=listbox]') && !e.ctrlKey && !e.altKey && ['Tab', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) return;
 	if(inText && e.key === 'Escape') {
@@ -370,19 +356,19 @@ let lastInputWasPointer = false;
 document.addEventListener('pointerdown', () => { lastInputWasPointer = true; }, true);
 document.addEventListener('keydown', () => { lastInputWasPointer = false; }, true);
 document.addEventListener('mousedown', e => {
-	if((e.target as HTMLElement).closest('button') && !(e.target as HTMLElement).closest('dialog, .menu')) e.preventDefault();
+	if((e.target as HTMLElement).closest('button') && !(e.target as HTMLElement).closest(`${OVERLAYS}, .daw-menubar`)) e.preventDefault();
 });
 document.addEventListener('change', e => {
 	const el = e.target as HTMLElement;
-	if(app.page === 'pattern' && !el.closest('dialog') && el.matches('select, input[type=range], input[type=checkbox]') && lastInputWasPointer) pattern.focus();
+	if(app.page === 'pattern' && !el.closest(OVERLAYS) && el.matches('select, input[type=range], input[type=checkbox]') && lastInputWasPointer) pattern.focus();
 });
 document.addEventListener('keydown', e => {
 	const el = e.target as HTMLElement;
-	if(e.key === 'Enter' && app.page === 'pattern' && el.matches('input[type=number]') && !el.closest('dialog')) pattern.focus();
+	if(e.key === 'Enter' && app.page === 'pattern' && el.matches('.sw-spin-input') && !el.closest(OVERLAYS)) pattern.focus();
 });
 
 const clipboardEvent = (type: 'copy' | 'cut' | 'paste') => (e: ClipboardEvent): void => {
-	if((e.target as HTMLElement | null)?.matches?.(TEXT_INPUTS) || document.querySelector('dialog[open]')) return;
+	if((e.target as HTMLElement | null)?.matches?.(TEXT_INPUTS) || document.querySelector('.ds-modal-backdrop')) return;
 	const page = app.page === 'pattern' ? pattern : otherPages.find(p => p.id === app.page)?.page;
 	if(!page?.copyText || (type !== 'paste' && !document.getSelection()?.isCollapsed)) return;
 	e.preventDefault();
