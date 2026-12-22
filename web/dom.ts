@@ -1,19 +1,26 @@
 // Copyright (c) 2004-2026, OpenMPT Project Developers and Contributors
 // BSD-3-Clause, see LICENSE.
-// Building blocks of the user interface.
+// Building blocks of the user interface, made of SoulWindow components.
+
+import { readTokens } from 'soulwindow/runtime';
+import * as sw from 'soulwindow/vanilla';
 
 type Child = Node | string | null | undefined | false;
 type Props = Record<string, unknown>;
 
-/** Creates an element. Functions are added as event listeners (`onclick`), booleans and `value` are set as properties, and everything else as attributes. */
-export function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Props = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
-	const el = document.createElement(tag);
+/** Functions are added as event listeners (`onclick`), booleans and `value` are set as properties, and everything else as attributes. */
+function setProps(el: HTMLElement, props: Props): void {
 	for(const [key, value] of Object.entries(props)) {
 		if(value === undefined || value === null) continue;
 		if(typeof value === 'function') el.addEventListener(key.slice(2), value as EventListener);
 		else if((typeof value === 'boolean' && !key.startsWith('aria')) || key === 'value') (el as unknown as Props)[key] = value;
 		else el.setAttribute(key, String(value));
 	}
+}
+/** Creates an element. */
+export function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Props = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
+	const el = document.createElement(tag);
+	setProps(el, props);
 	el.append(...children.filter((c): c is Node | string => c !== null && c !== undefined && c !== false));
 	return el;
 }
@@ -21,67 +28,68 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Props = 
 let lastId = 0;
 export const newId = (): string => `u${++lastId}`;
 
-// ---------------------------------------------------------------- Icons
+// ---------------------------------------------------------------- Buttons and fields
 
-/** Paths on a grid of 16 x 16 */
+/** Names in Bootstrap Icons */
 const ICONS = {
-	play: 'M4 2.5v11l9-5.5z',
-	playPattern: 'M6 3.5v9l7.5-4.5zM2.5 3h1.5v10H2.5z',
-	stop: 'M3.5 3.5h9v9h-9z',
-	record: 'M8 3.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9z',
-	repeat: 'M4 4h7V2l3.5 2.8L11 7.6V5.5H4.5v3H3V5a1 1 0 0 1 1-1zM12 12H5v2l-3.5-2.8L5 8.4v2.1h6.5v-3H13V11a1 1 0 0 1-1 1z',
-	follow: 'M2 3h12v1.5H2zM2 7.2h7v1.6H2zM2 11.5h12V13H2zM11 5.5L14.5 8L11 10.5z',
-	menu: 'M2 3.5h12V5H2zM2 7.3h12v1.5H2zM2 11h12v1.5H2z',
-	theme: 'M8 2a6 6 0 1 0 0 12A6 6 0 1 0 8 2zm0 1.5v9a4.5 4.5 0 0 1 0-9z',
-	add: 'M7.2 3h1.6v4.2H13v1.6H8.8V13H7.2V8.8H3V7.2h4.2z',
-	remove: 'M3 7.2h10v1.6H3z',
-	close: 'M4.4 3.3L8 6.9l3.6-3.6 1.1 1.1L9.1 8l3.6 3.6-1.1 1.1L8 9.1l-3.6 3.6-1.1-1.1L6.9 8 3.3 4.4z',
-	copy: 'M2.5 2.5h8V5H13v8.5H5V11H2.5zM4 4v5.5h1V5h4V4z',
-	up: 'M8 4l5 6.5H3z',
-	down: 'M8 12L3 5.5h10z',
-	open: 'M2 3.5h4.5L8 5h6v1.5H4.5L2.8 11 2 12zM5 7.5h10L13 13H3z',
-	save: 'M2.5 2.5h9l2 2v9h-11zM5 4v3h5V4zM5 9.5V12h6V9.5z',
-	undo: 'M6.5 3v2.5H10a3.8 3.8 0 0 1 0 7.5H5v-1.6h5a2.2 2.2 0 0 0 0-4.3H6.5V9.5L2 6.2z',
-	redo: 'M9.5 3v2.5H6a3.8 3.8 0 0 0 0 7.5h5v-1.6H6a2.2 2.2 0 0 1 0-4.3h3.5V9.5L14 6.2z',
-	mute: 'M2 6h2.5L8 3v10L4.5 10H2zM10 6l1-1 1.5 1.5L14 5l1 1-1.5 1.5L15 9l-1 1-1.5-1.5L11 10l-1-1 1.5-1.5z',
-	more: 'M3 6.8a1.3 1.3 0 1 0 .1 0zM8 6.8a1.3 1.3 0 1 0 .1 0zM13 6.8a1.3 1.3 0 1 0 .1 0z',
+	play: 'play-fill', playPattern: 'skip-start-fill', stop: 'stop-fill', record: 'record-fill', repeat: 'repeat', follow: 'text-indent-left', menu: 'layout-sidebar', theme: 'palette',
+	add: 'plus-lg', remove: 'dash-lg', close: 'x-lg', copy: 'copy', open: 'folder2-open', save: 'download', undo: 'arrow-counterclockwise',
 } as const;
 export type IconName = keyof typeof ICONS;
 
-export function icon(name: IconName): SVGSVGElement {
-	const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg'), path = document.createElementNS(NS, 'path');
-	svg.setAttribute('viewBox', '0 0 16 16');
-	svg.setAttribute('aria-hidden', 'true');
-	path.setAttribute('d', ICONS[name]);
-	path.setAttribute('fill-rule', 'evenodd');
-	svg.append(path);
-	return svg;
+type ButtonProps = Props & { kind?: 'primary' | 'danger' };
+export function button(label: string, onClick: (e: MouseEvent) => void, { kind, ...props }: ButtonProps = {}): HTMLButtonElement {
+	const el = sw.button({ text: label, onClick, variant: kind });
+	setProps(el, props);
+	return el;
+}
+export function iconButton(name: IconName, title: string, onClick: (e: MouseEvent) => void, props: Props = {}): HTMLButtonElement {
+	const el = sw.button({ icon: ICONS[name], title, onClick });
+	setProps(el, props);
+	return el;
+}
+/** Button that opens a menu */
+export function menuButton(label: string, items: () => readonly MenuItem[]): HTMLButtonElement {
+	const el = button(label, () => showMenu(items(), el), { 'aria-haspopup': 'menu' });
+	el.append(sw.icon('chevron-down'));
+	return el;
 }
 
-export const button = (label: string, onclick: (e: MouseEvent) => void, props: Props = {}): HTMLButtonElement => h('button', { type: 'button', onclick, ...props }, label);
-export function iconButton(name: IconName, label: string, onclick: (e: MouseEvent) => void, props: Props = {}): HTMLButtonElement {
-	return h('button', { type: 'button', class: 'icon', title: label, 'aria-label': label, onclick, ...props }, icon(name));
+export const textInput = (props: Props = {}): HTMLInputElement => h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', ...props, class: `input-field ${props.class ?? ''}` });
+export const textArea = (props: Props = {}): HTMLTextAreaElement => h('textarea', { spellcheck: 'false', ...props, class: `input-field ${props.class ?? ''}` });
+export const slider = (props: Props = {}): HTMLInputElement => h('input', { type: 'range', ...props, class: 'daw-range' });
+export type Options = readonly (readonly [value: string, label: string])[];
+export const selectBox = (options: Options = [], props: Props = {}): HTMLSelectElement =>
+	h('select', { ...props, class: `input-field ds-select ${props.class ?? ''}` }, ...options.map(([value, label]) => h('option', { value }, label)));
+/** Label in front of a control, for toolbars and lines with several fields */
+export function field(label: string, control: HTMLElement, value?: string): ReturnType<typeof sw.fieldRow> {
+	const input = control.matches('input, select') ? control : control.querySelector<HTMLElement>('input, select')!;
+	input.id ||= newId();
+	return sw.fieldRow({ label, for: input.id, control, value, inline: true });
+}
+/** Label and control on a line of a form */
+export function formRow(label: string, control: HTMLElement, hint?: string): HTMLElement {
+	const input = control.matches('input, select, textarea') ? control : control.querySelector<HTMLElement>('input, select')!;
+	input.id ||= newId();
+	return sw.fieldRow({ label, for: input.id, control, hint });
+}
+export function toolbar(...children: HTMLElement[]): HTMLElement {
+	for(const el of children) if(el.matches('.sw-field')) el.classList.add('sw-field--inline');
+	return h('div', { class: 'toolbar', role: 'toolbar' }, ...children);
+}
+/** Part of a page or dialog with a heading */
+export function box(title: string, children: readonly Child[], props: Props = {}): HTMLElement {
+	const { root, body } = sw.groupBox({ title });
+	root.setAttribute('role', 'group');
+	root.setAttribute('aria-label', title);
+	root.classList.add(...String(props.class ?? '').split(' ').filter(Boolean));
+	body.append(...children.filter((c): c is Node | string => Boolean(c)));
+	return root;
 }
 
 // ---------------------------------------------------------------- Messages
 
-export type Severity = 'info' | 'error';
-
-export function toast(message: string, severity: Severity = 'info'): void {
-	let area = document.getElementById('toasts');
-	if(!area) {
-		area = h('div', { id: 'toasts', role: 'status', 'aria-live': 'polite' });
-		document.body.append(area);
-	}
-	// Dialogs are in front of everything else, so the messages have to be there, too.
-	(document.querySelector('dialog[open]:last-of-type') ?? document.body).append(area);
-	const el = h('div', { class: `toast ${severity}` }, h('span', {}, message));
-	const close = iconButton('remove', 'Close message', () => el.remove());
-	el.append(close);
-	area.append(el);
-	while(area.children.length > 4) area.firstElementChild!.remove();
-	setTimeout(() => el.remove(), severity === 'error' ? 9000 : 4000);
-}
+export function toast(message: string, tone: 'info' | 'error' = 'info'): void { sw.toast({ text: message, tone }); }
 
 /** Runs an operation and shows its error message. */
 export function attempt<T>(fn: () => T): T | undefined {
@@ -104,86 +112,38 @@ export type MenuItem = '-' | {
 	run: () => void;
 };
 
-let closeMenu: (() => void) | null = null;
+/** Converts menu items for SoulWindow, without separators that have nothing to separate. */
+export const menuItems = (items: readonly MenuItem[]): (sw.MenuItem | 'separator')[] => items
+	.filter((item, i) => item !== '-' || (i > 0 && items[i - 1] !== '-' && items.slice(i).some(next => next !== '-')))
+	.map(item => (item === '-' ? 'separator' : { label: item.label, shortcut: item.hint, checked: item.checked, disabled: item.disabled, action: item.run }));
 
 /** Shows a menu at a position or below an element. */
-export function showMenu(items: readonly MenuItem[], at: HTMLElement | { x: number; y: number }, { onSide, onClose }: { onSide?: (direction: 1 | -1) => void; onClose?: () => void } = {}): void {
-	closeMenu?.();
-	const focused = document.activeElement as HTMLElement | null;
-	const menu = h('div', { class: 'menu', role: 'menu', tabindex: '-1' });
-	const close = (refocus: boolean): void => {
-		if(closeMenu !== closeThis) return;
-		closeMenu = null;
-		menu.remove();
-		document.removeEventListener('pointerdown', onOutside, true);
-		window.removeEventListener('blur', closeThis);
-		onClose?.();
-		if(refocus) focused?.focus();
-	};
-	const closeThis = (): void => close(false);
-	const onOutside = (e: Event): void => {
-		if(!menu.contains(e.target as Node)) {
-			close(false);
-			// Clicking the button of an open menu only closes it.
-			if(at instanceof HTMLElement && at.contains(e.target as Node)) at.addEventListener('click', stop => stop.stopImmediatePropagation(), { capture: true, once: true });
-		}
-	};
-	for(const item of items) {
-		if(item === '-') {
-			if(menu.lastElementChild && menu.lastElementChild.tagName !== 'HR') menu.append(h('hr'));
-			continue;
-		}
-		menu.append(h('button', {
-			type: 'button', role: item.checked === undefined ? 'menuitem' : 'menuitemcheckbox', tabindex: '-1',
-			'aria-checked': item.checked === undefined ? undefined : String(item.checked), disabled: item.disabled ?? false,
-			onclick: () => {
-				close(true);
-				item.run();
-			},
-			onpointerenter: (e: Event) => (e.target as HTMLElement).focus({ preventScroll: true }),
-		}, h('span', { class: 'check' }, item.checked ? '✓' : ''), h('span', { class: 'label' }, item.label), h('kbd', {}, item.hint ?? '')));
-	}
-	if(menu.lastElementChild?.tagName === 'HR') menu.lastElementChild.remove();
-	menu.addEventListener('keydown', e => {
-		const entries = [...menu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')], index = entries.indexOf(document.activeElement as HTMLButtonElement);
-		const go = (i: number): void => entries[(i + entries.length) % entries.length]?.focus();
-		if(e.key === 'ArrowDown') go(index + 1);
-		else if(e.key === 'ArrowUp') go(index < 0 ? entries.length - 1 : index - 1);
-		else if(e.key === 'Home') go(0);
-		else if(e.key === 'End') go(entries.length - 1);
-		else if(e.key === 'Escape' || e.key === 'Tab') close(true);
-		else if(e.key === 'ArrowLeft') onSide?.(-1);
-		else if(e.key === 'ArrowRight') onSide?.(1);
-		else if(/^[a-z0-9]$/i.test(e.key) && !e.ctrlKey && !e.altKey) {
-			const matches = (b: HTMLButtonElement): boolean => b.querySelector('.label')!.textContent!.toLowerCase().startsWith(e.key.toLowerCase());
-			[...entries.slice(index + 1), ...entries].find(matches)?.focus();
-		} else if(e.key !== 'Enter' && e.key !== ' ') return;
-		e.stopPropagation();
-		if(e.key !== 'Enter' && e.key !== ' ') e.preventDefault();
-	});
-	menu.addEventListener('contextmenu', e => e.preventDefault());
-	(focused?.closest('dialog') ?? document.body).append(menu);
-	const rect = at instanceof HTMLElement ? at.getBoundingClientRect() : null, { offsetWidth: w, offsetHeight: height } = menu;
-	const x = rect ? rect.left : (at as { x: number }).x, y = rect ? rect.bottom : (at as { y: number }).y;
-	menu.style.left = `${Math.max(4, Math.min(x, innerWidth - w - 4))}px`;
-	menu.style.top = `${Math.max(4, y + height > innerHeight - 4 ? (rect ? innerHeight - height - 4 : y - height) : y)}px`;
-	closeMenu = closeThis;
-	document.addEventListener('pointerdown', onOutside, true);
-	window.addEventListener('blur', closeThis);
-	menu.focus({ preventScroll: true });
+export function showMenu(items: readonly MenuItem[], at: HTMLElement | { x: number; y: number }): void {
+	sw.contextMenu({ items: menuItems(items), ...(at instanceof HTMLElement ? { anchor: at } : { x: at.x, y: at.y }) });
 }
 
 // ---------------------------------------------------------------- Dialogs
 
+/** Elements that are in front of the page and handle the keyboard themselves */
+export const OVERLAYS = '.ds-modal-backdrop, .sw-menu, .daw-menu-pop';
+
 export interface DialogButton<T> { label: string; value: T; kind?: 'primary' | 'danger' }
+interface DialogOptions<T> {
+	wide?: boolean;
+	class?: string;
+	/** Returns a message if the dialog cannot be closed with this button. */
+	check?: (value: T) => string | null;
+	/** Whether Enter in a field chooses the primary button */
+	enter?: boolean;
+	/** Closes the dialog. */
+	signal?: AbortSignal;
+}
 
 /** Shows a modal dialog and returns the value of the chosen button, or null if it was closed. */
-export function dialog<T>(title: string, content: readonly Child[], buttons: readonly DialogButton<T>[], { wide = false, check }: { wide?: boolean; check?: (value: T) => string | null } = {}): Promise<T | null> {
-	closeMenu?.();
+export function dialog<T>(title: string, content: readonly Child[], buttons: readonly DialogButton<T>[], { wide = false, class: className, check, enter = true, signal }: DialogOptions<T> = {}): Promise<T | null> {
 	return new Promise(resolve => {
-		const id = newId(), focused = document.activeElement as HTMLElement | null;
 		let result: T | null = null;
-		const error = h('p', { class: 'dialog-error', role: 'alert' });
+		const error = h('p', { class: 'dialog-error', role: 'alert' }), primary = buttons.find(b => b.kind === 'primary');
 		const choose = (value: T): void => {
 			const message = check?.(value);
 			if(message) {
@@ -191,32 +151,27 @@ export function dialog<T>(title: string, content: readonly Child[], buttons: rea
 				return;
 			}
 			result = value;
-			el.close();
+			modal.close();
 		};
-		const primary = buttons.find(b => b.kind === 'primary');
-		const el = h('dialog', { 'aria-labelledby': id, class: wide ? 'wide' : '' },
-			h('form', {
-				method: 'dialog', onsubmit: (e: Event) => {
-					e.preventDefault();
-					if(primary) choose(primary.value);
-				},
-			},
-			h('h2', { id }, title), h('div', { class: 'dialog-body' }, ...content), error,
-			h('div', { class: 'dialog-buttons' }, ...buttons.map(b =>
-				h('button', { type: b === primary ? 'submit' : 'button', class: b.kind ?? '', onclick: b === primary ? undefined : () => choose(b.value) }, b.label)))));
-		el.addEventListener('close', () => {
-			// Keep the messages
-			const toasts = el.querySelector('#toasts');
-			if(toasts) document.body.append(toasts);
-			el.remove();
-			focused?.focus();
-			resolve(result);
+		const modal = sw.modal({
+			title, class: className, body: content.filter((c): c is Node | string => Boolean(c)), footer: buttons.map(b => button(b.label, () => choose(b.value), { kind: b.kind })),
+			width: wide ? 800 : 460, sheet: true, onClose: () => resolve(result),
 		});
-		// Keys must not have an effect on the page behind the dialog.
-		el.addEventListener('keydown', e => e.stopPropagation());
-		document.body.append(el);
-		el.showModal();
-		(el.querySelector<HTMLElement>('[autofocus]') ?? el.querySelector<HTMLElement>('.dialog-body :is(input, select, textarea)') ?? el.querySelector<HTMLElement>('button.primary') ?? el.querySelector<HTMLElement>('.dialog-buttons button'))?.focus();
+		modal.footer.before(error);
+		signal?.addEventListener('abort', () => modal.close());
+		if(!enter || !primary) return;
+		modal.body.addEventListener('keydown', e => {
+			// Leaving a number field stores its value; otherwise the first Enter would only do that.
+			const el = e.target as HTMLElement;
+			if(e.key !== 'Enter' || !el.matches('.sw-spin-input')) return;
+			el.blur();
+			el.focus();
+		}, true);
+		modal.body.addEventListener('keydown', e => {
+			if(e.key !== 'Enter' || e.isComposing || e.defaultPrevented || !(e.target as HTMLElement).matches('input')) return;
+			e.preventDefault();
+			choose(primary.value);
+		});
 	});
 }
 
@@ -227,10 +182,11 @@ export interface FormField {
 	label: string;
 	type: 'number' | 'text' | 'textarea' | 'select' | 'checkbox';
 	value: string | number | boolean;
-	options?: readonly (readonly [value: string, label: string])[];
+	options?: Options;
 	min?: number;
 	max?: number;
-	step?: number | 'any';
+	/** Decimal places */
+	digits?: number;
 	hint?: string;
 	/** Not available in the current situation; the result contains the given value. */
 	hidden?: boolean;
@@ -241,21 +197,28 @@ export type FormValues<F extends Record<string, FormField>> = { [K in keyof F]: 
 /** Asks for a set of values. Returns null if the dialog was cancelled. */
 export async function formDialog<const F extends Record<string, FormField>>(title: string, fields: F, okLabel: string,
 	{ intro, check, onInput }: { intro?: string; check?: (values: FormValues<F>) => string | null; onInput?: (values: FormValues<F>, output: HTMLElement) => void } = {}): Promise<FormValues<F> | null> {
-	const controls = new Map<string, HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>();
-	const rows = Object.entries<FormField>(fields).map(([key, f]) => {
-		const id = newId();
-		const control = f.type === 'select' ? h('select', { id }, ...f.options!.map(([value, label]) => h('option', { value }, label)))
-			: f.type === 'textarea' ? h('textarea', { id, rows: 6 })
-			: h('input', { id, type: f.type, min: f.min, max: f.max, step: f.step });
-		if(f.type === 'checkbox') (control as HTMLInputElement).checked = Boolean(f.value);
-		else control.value = String(f.value);
-		controls.set(key, control);
-		const label = h('label', { for: id }, f.label);
-		return h('div', { class: f.type === 'checkbox' ? 'form-row check' : 'form-row', hidden: f.hidden ?? false }, ...(f.type === 'checkbox' ? [control, label] : [label, control]), f.hint ? h('small', {}, f.hint) : null);
-	});
-	const read = (): FormValues<F> => Object.fromEntries([...controls].map(([key, c]) =>
-		[key, fields[key].type === 'checkbox' ? (c as HTMLInputElement).checked : fields[key].type === 'number' ? (c.value.trim() === '' ? NaN : Number(c.value)) : c.value])) as FormValues<F>;
+	interface FormControl { el: HTMLElement; read: () => string | number | boolean }
 	const output = h('p', { class: 'form-output', 'aria-live': 'polite' });
+	const changed = (): void => onInput?.(read(), output);
+	const controls = new Map(Object.entries<FormField>(fields).map(([key, f]): [string, FormControl] => {
+		if(f.type === 'checkbox') {
+			const control = sw.checkbox({ text: f.label, checked: Boolean(f.value) });
+			return [key, { el: control, read: () => control.input.checked }];
+		}
+		if(f.type === 'number') {
+			const control = sw.numericUpDown({ value: Number(f.value), min: f.min, max: f.max, snap: false, decimals: f.digits, onChange: changed });
+			// Not the value that was committed last, so that the output follows the typing.
+			return [key, { el: formRow(f.label, control, f.hint), read: () => (control.input.value.trim() === '' ? NaN : Number(control.input.value.replace(',', '.'))) }];
+		}
+		const control = f.type === 'select' ? selectBox(f.options) : f.type === 'textarea' ? textArea({ rows: 6 }) : textInput();
+		control.value = String(f.value);
+		return [key, { el: formRow(f.label, control, f.hint), read: () => control.value }];
+	}));
+	for(const [key, { el }] of controls) {
+		el.hidden = fields[key].hidden ?? false;
+		el.addEventListener('input', changed);
+	}
+	const read = (): FormValues<F> => Object.fromEntries([...controls].map(([key, c]) => [key, c.read()])) as FormValues<F>;
 	const validate = (): string | null => {
 		for(const [key, f] of Object.entries<FormField>(fields)) {
 			const v = (read() as Record<string, unknown>)[key];
@@ -265,9 +228,8 @@ export async function formDialog<const F extends Record<string, FormField>>(titl
 		}
 		return check?.(read()) ?? null;
 	};
-	for(const c of controls.values()) c.addEventListener('input', () => onInput?.(read(), output));
-	onInput?.(read(), output);
-	const ok = await dialog(title, [intro ? h('p', {}, intro) : null, ...rows, onInput ? output : null],
+	changed();
+	const ok = await dialog(title, [intro ? h('p', {}, intro) : null, ...[...controls.values()].map(c => c.el), onInput ? output : null],
 		[{ label: 'Cancel', value: false }, { label: okLabel, value: true, kind: 'primary' }], { check: v => (v ? validate() : null) });
 	return ok ? read() : null;
 }
@@ -289,55 +251,51 @@ interface ControlOptions<T> {
 let lastMerge = 0;
 export const newMergeKey = (): string => `ui${++lastMerge}`;
 
-function row(label: string, id: string, control: HTMLElement, title?: string, ...more: Child[]): HTMLElement {
-	return h('div', { class: 'prop', title }, h('label', { for: id }, label), control, ...more);
-}
+/** Without a label, the control is returned alone. */
+const row = (label: string, id: string, control: HTMLElement, title?: string, value?: string): HTMLElement & { setValue?: (text: string) => void } =>
+	(label ? sw.fieldRow({ label, for: id, control, title, value }) : control);
 
-export function numberControl({ label, get, set, enabled, title, min, max, step = 1, digits = 0 }: ControlOptions<number> & { min?: number; max?: number; step?: number | 'any'; digits?: number }): Control {
+export function numberControl({ label, get, set, enabled, title, min, max, step = 1, digits = 0 }: ControlOptions<number> & { min?: number; max?: number; step?: number; digits?: number }): Control {
 	const id = newId();
-	const show = (): string => String(Number(get().toFixed(digits)));
-	const commit = (): void => {
-		const v = Number(input.value);
-		if(input.value.trim() !== '' && Number.isFinite(v) && v !== Number(show())) attempt(() => set(Math.max(min ?? -Infinity, Math.min(max ?? Infinity, v))));
-		input.value = show();
+	const input = sw.numericUpDown({ id, value: min ?? 0, min, max, step, snap: false, decimals: digits, onChange: v => {
+		attempt(() => set(v));
+		update();
+	} });
+	const update = (): void => {
+		input.set(Number(get().toFixed(digits)));
+		input.setDisabled(enabled ? !enabled() : false);
 	};
-	const input = h('input', { id, type: 'number', min, max, step, onchange: commit });
-	return { el: row(label, id, input, title), update: () => {
-		if(document.activeElement !== input || !input.matches(':user-invalid')) input.value = show();
-		input.disabled = enabled ? !enabled() : false;
-	} };
+	return { el: row(label, id, input, title), update };
 }
 
 /** Slider with a description of its value */
 export function sliderControl({ label, get, set, enabled, title, min, max, step = 1, format = String }: ControlOptions<number> & { min: number; max: number; step?: number; format?: (v: number) => string }): Control {
 	const id = newId();
 	let merge = newMergeKey();
-	const output = h('output', { for: id });
-	const input = h('input', {
-		id, type: 'range', min, max, step,
+	const input = slider({
+		id, min, max, step,
 		oninput: () => {
 			attempt(() => set(Number(input.value), merge));
-			output.textContent = format(get());
+			el.setValue?.(format(get()));
 		},
 		onchange: () => { merge = newMergeKey(); },
 	});
-	return { el: row(label, id, input, title, output), update: () => {
+	const el = row(label, id, input, title, '');
+	return { el, update: () => {
 		const v = get();
 		input.value = String(v);
 		input.setAttribute('aria-valuetext', format(v));
-		output.textContent = format(v);
+		el.setValue?.(format(v));
 		input.disabled = enabled ? !enabled() : false;
 	} };
 }
 
 export function textControl({ label, get, set, enabled, title, maxLength }: ControlOptions<string> & { maxLength?: () => number }): Control {
 	const id = newId();
-	const input = h('input', {
-		id, type: 'text', spellcheck: 'false', autocomplete: 'off', onchange: () => {
-			if(input.value !== get()) attempt(() => set(input.value));
-			input.value = get();
-		},
-	});
+	const input = textInput({ id, onchange: () => {
+		if(input.value !== get()) attempt(() => set(input.value));
+		input.value = get();
+	} });
 	return { el: row(label, id, input, title), update: () => {
 		input.value = get();
 		if(maxLength) input.maxLength = maxLength();
@@ -345,10 +303,10 @@ export function textControl({ label, get, set, enabled, title, maxLength }: Cont
 	} };
 }
 
-export function selectControl({ label, get, set, enabled, title, options }: ControlOptions<string> & { options: () => readonly (readonly [value: string, label: string])[] }): Control {
+export function selectControl({ label, get, set, enabled, title, options }: ControlOptions<string> & { options: () => Options }): Control {
 	const id = newId();
 	let shown = '';
-	const input = h('select', { id, onchange: () => {
+	const input = selectBox([], { id, onchange: () => {
 		attempt(() => set(input.value));
 		update();
 	} });
@@ -363,23 +321,28 @@ export function selectControl({ label, get, set, enabled, title, options }: Cont
 }
 
 export function checkControl({ label, get, set, enabled, title }: ControlOptions<boolean>): Control {
-	const id = newId();
-	const input = h('input', { id, type: 'checkbox', onchange: () => {
-		attempt(() => set(input.checked));
-		input.checked = get();
+	const el = sw.checkbox({ text: label || undefined, title, onChange: v => {
+		attempt(() => set(v));
+		el.set(get());
 	} });
-	return { el: h('div', { class: 'prop check', title }, input, h('label', { for: id }, label)), update: () => {
-		input.checked = get();
-		input.disabled = enabled ? !enabled() : false;
+	return { el, update: () => {
+		el.set(get());
+		el.setDisabled(enabled ? !enabled() : false);
 	} };
 }
 
 /** Controls with a common heading */
-export function group(title: string, controls: readonly (Control | HTMLElement)[], props: Props = {}): Control {
+export function group(title: string, controls: readonly (Control | HTMLElement)[]): Control {
 	const isControl = (c: Control | HTMLElement): c is Control => 'update' in c && 'el' in c;
+	return { el: box(title, controls.map(c => (isControl(c) ? c.el : c))), update: () => { for(const c of controls) if(isControl(c)) c.update(); } };
+}
+
+/** Colours of the theme for drawings of samples and envelopes */
+export function canvasColors() {
+	const tl = readTokens('--tl-'), trk = readTokens('--trk-');
 	return {
-		el: h('fieldset', props, h('legend', {}, title), ...controls.map(c => (isControl(c) ? c.el : c))),
-		update: () => { for(const c of controls) if(isControl(c)) c.update(); },
+		background: tl.bg, beat: trk.beat, measure: trk.line, centre: tl.waveCentre, wave: tl.waveMix, selection: tl.selection, loop: tl.loop, sustain: tl.sustain, playing: tl.playhead,
+		cursor: trk.cursor, cue: tl.rulerText, font: `11px ${readTokens('--sw-font-').ui}`,
 	};
 }
 

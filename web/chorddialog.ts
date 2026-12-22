@@ -3,13 +3,12 @@
 // BSD-3-Clause, see LICENSE.
 // Chord editor and split keyboard, based on CChordEditor and CSplitKeyboardSettings in mptrack/PatternEditorDialogs.cpp.
 
+import { pianoKeys } from 'soulwindow/vanilla';
 import * as D from '../src/defs.ts';
 import { type Chord, CHORD_KEYS, CHORD_RANGE, defaultChords, MAX_CHORD_NOTES, MAX_SPLIT_OCTAVES, noteInOctave, noteName, NOTES, toggleChordNote } from '../src/editor/index.ts';
 import type { App } from './app.ts';
 import { keyLabel } from './commands.ts';
-import { button, dialog, formDialog, h, newId } from './dom.ts';
-
-const isBlack = (note: number): boolean => [1, 3, 6, 8, 10].includes(((note % 12) + 12) % 12);
+import { button, dialog, formDialog, formRow, h, type Options, selectBox } from './dom.ts';
 
 /** Changes the chords that are entered with Shift and a note key. */
 export async function chordDialog(app: App): Promise<void> {
@@ -25,11 +24,10 @@ export async function chordDialog(app: App): Promise<void> {
 		chords[index] = chord;
 		update();
 	};
-	const select = (options: readonly (readonly [string, string])[], onchange: (v: string) => void): HTMLSelectElement => {
-		const el = h('select', { id: newId(), onchange: () => onchange(el.value) }, ...options.map(([value, text]) => h('option', { value }, text)));
+	const select = (options: Options, onchange: (v: string) => void): HTMLSelectElement => {
+		const el = selectBox(options, { onchange: () => onchange(el.value) });
 		return el;
 	};
-	const row = (label: string, control: HTMLElement): HTMLElement => h('div', { class: 'form-row' }, h('label', { for: control.id }, label), control);
 	const noteKeys = [...app.keys.all.keys()].filter(id => /^note\.\d/.test(id));
 	const shortcut = select(noteKeys.map((id, i) => [String(i), `${offsetName(i)}${app.keys.keys(id)[0] ? `, Shift+${keyLabel(app.keys.keys(id)[0], NOTES)}` : ''}`]), v => {
 		index = Number(v);
@@ -42,18 +40,11 @@ export async function chordDialog(app: App): Promise<void> {
 		else list[Math.min(i, list.length)] = Number(v);
 		change({ ...chords[index], notes: [...new Set(list)].sort((a, b) => a - b) });
 	}));
-	const piano = h('div', { class: 'piano', role: 'group', 'aria-label': 'Notes of the chord' });
 	const [first, end] = CHORD_RANGE;
-	const whiteCount = Array.from({ length: end - first }, (_, i) => first + i).filter(n => !isBlack(n)).length;
-	let position = 0;
-	for(let n = first; n < end; n++) {
-		const black = isBlack(n), width = 100 / whiteCount;
-		piano.append(h('button', {
-			type: 'button', class: black ? 'black' : 'white', 'data-note': n, style: black ? `left: ${position * width - width * .32}%; width: ${width * .64}%` : `left: ${position * width}%; width: ${width}%`,
-			onclick: () => change(toggleChordNote(chords[index], n)),
-		}));
-		if(!black) position++;
-	}
+	/** The keyboard uses MIDI notes. */
+	const MIDDLE = 60;
+	let keyboard: ReturnType<typeof pianoKeys> | null = null, shownNames: boolean | null = null;
+	const piano = h('div');
 	const hint = h('p', { class: 'hint' });
 	/** Offset of the base note on the keyboard of the dialog */
 	const baseOffset = (chord: Chord): number => (chord.key === 'relative' ? 0 : chord.key % 12);
@@ -67,32 +58,28 @@ export async function chordDialog(app: App): Promise<void> {
 			el.value = String(chord.notes[i] ?? '');
 			el.disabled = i > chord.notes.length;
 		});
-		for(const el of piano.children as unknown as Iterable<HTMLElement>) {
-			const n = Number(el.dataset.note), isOn = chord.notes.includes(n);
-			el.classList.toggle('base', n === base);
-			el.setAttribute('aria-pressed', String(isOn));
-			el.setAttribute('aria-label', text(n) + (n === base ? ', base note' : ''));
-			el.title = text(n);
+		if(shownNames !== isRelative) {
+			keyboard = pianoKeys({ low: first + MIDDLE, high: end - 1 + MIDDLE, ariaLabel: 'Notes of the chord', noteName: n => text(n - MIDDLE), onKey: n => change(toggleChordNote(chords[index], n - MIDDLE)) });
+			piano.replaceChildren(keyboard);
 		}
+		shownNames = isRelative;
+		keyboard!.set({ pressed: chord.notes.map(n => n + MIDDLE), root: base + MIDDLE });
 		hint.textContent = isRelative
 			? 'The chord starts at the note that is already in the pattern, or at that of the last chord. The keyboard shows the distance from it.'
 			: 'The notes are in the octave of the base note, which starts at the marked C key in the middle, or in the next ones.';
 	};
-	const preview = h('button', {
-		type: 'button',
-		onclick: () => {
+	const preview = button('Play', () => {
 			const start = noteInOctave(app.doc, 0, app.settings.octave, app.instrument);
 			app.entry.chordNotes(chords[index], start + index, 0, start).forEach((note, i) => app.press(`chord/${i}`, note, { instr: app.instrument || 1 }));
 			clearTimeout(timer);
 			timer = window.setTimeout(stop, 1000);
-		},
-	}, 'Play');
+	});
 	let timer = 0;
 	const stop = (): void => { for(let i = 0; i <= MAX_CHORD_NOTES; i++) app.release(`chord/${i}`); };
 	update();
 	const ok = await dialog('Chord Editor', [
 		h('p', {}, 'In the note column, Shift and a note key enter a chord in the channel of the cursor and those to its right.'),
-		row('Shortcut', shortcut), row('Base note', key), ...notes.map((el, i) => row(`Note ${i + 2}`, el)), piano, hint,
+		formRow('Shortcut', shortcut), formRow('Base note', key), ...notes.map((el, i) => formRow(`Note ${i + 2}`, el)), piano, hint,
 		h('div', { class: 'row' }, preview, button('Clear', () => change({ ...chords[index], notes: [] })), button('Reset', () => change(defaultChords()[index])), button('Reset All', () => {
 			chords.splice(0, chords.length, ...defaultChords());
 			update();

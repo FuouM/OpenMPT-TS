@@ -2,13 +2,13 @@
 // BSD-3-Clause, see LICENSE.
 // Plugin slots, based on mptrack/View_gen.cpp and mptrack/AbstractVstEditor.cpp.
 
+import { listBox } from 'soulwindow/vanilla';
 import * as D from '../src/defs.ts';
 import type { PluginProperties } from '../src/editor/index.ts';
 import { type MixPluginSlot, PluginMixMode } from '../src/mixplugin.ts';
 import { LFOPlugin } from '../src/plugins/lfo.ts';
 import { pluginParameters, PLUGINS } from '../src/plugins/manager.ts';
 import type { MixPlugin } from '../src/plugins/plugin.ts';
-import { clamp } from '../src/util.ts';
 import { affects, type App } from './app.ts';
 import { attempt, button, checkControl, type Control, group, h, type MenuItem, selectControl, sliderControl, textControl } from './dom.ts';
 import type { Files } from './files.ts';
@@ -19,7 +19,8 @@ export class PluginPage implements Page {
 	readonly el: HTMLElement;
 	private readonly app: App;
 	private readonly files: Files;
-	private readonly list = h('div', { class: 'plugin-slots', role: 'listbox', tabindex: '0', 'aria-label': 'Plugin slots' });
+	private readonly list = listBox({ class: 'plugin-slots', plain: true, ariaLabel: 'Plugin slots', onSelect: v => this.select(Number(v)) });
+	private shownNames = '';
 	private readonly editor = h('div', { class: 'scroll' });
 	private slot = 0;
 	/** Slot and type that the controls have been created for */
@@ -30,18 +31,6 @@ export class PluginPage implements Page {
 		this.app = app;
 		this.files = files;
 		this.el = h('section', { class: 'page', 'aria-label': 'Plugins' }, h('div', { class: 'plugin-layout' }, this.list, this.editor));
-		this.list.addEventListener('click', e => {
-			const row = (e.target as HTMLElement).closest('[role=option]');
-			if(row) this.select([...this.list.children].indexOf(row));
-		});
-		this.list.addEventListener('keydown', e => {
-			const move = { ArrowUp: -1, ArrowDown: 1, PageUp: -10, PageDown: 10, Home: -D.MAX_MIXPLUGINS, End: D.MAX_MIXPLUGINS }[e.key];
-			if(!move || e.ctrlKey || e.altKey) return;
-			e.preventDefault();
-			e.stopPropagation();
-			this.select(clamp(this.slot + move, 0, D.MAX_MIXPLUGINS - 1));
-			this.list.children[this.slot].scrollIntoView({ block: 'nearest' });
-		});
 		for(const event of ['document', 'page'] as const) app.on(event, () => this.update());
 		app.on('change', parts => { if(affects(parts, 'song', 'channels', 'instrument')) this.update(); });
 	}
@@ -58,18 +47,14 @@ export class PluginPage implements Page {
 		if(!app.doc.specs.supportsPlugins) {
 			list.hidden = true;
 			this.shown = '';
-			editor.replaceChildren(h('div', { class: 'empty' }, h('p', {}, `The ${app.doc.formatName} format does not support plugins.`), h('div', { class: 'row' }, button('Convert the Song…', () => { void this.files.convert(); }))));
+			editor.replaceChildren(h('div', { class: 'ds-empty-state' }, h('p', {}, `The ${app.doc.formatName} format does not support plugins.`), h('div', { class: 'row' }, button('Convert the Song…', () => { void this.files.convert(); }))));
 			return;
 		}
 		list.hidden = false;
-		if(!list.childElementCount) for(let i = 0; i < D.MAX_MIXPLUGINS; i++) list.append(h('div', { role: 'option', id: `plugin-${i}` }, h('b', {}, String(i + 1).padStart(3, ' ')), h('span')));
-		for(let i = 0; i < D.MAX_MIXPLUGINS; i++) {
-			const row = list.children[i], name = pluginName(app, app.snd.m_MixPlugins[i]) || '–';
-			if(row.lastElementChild!.textContent !== name) row.lastElementChild!.textContent = name;
-			row.classList.toggle('dim', name === '–');
-			row.setAttribute('aria-selected', String(i === this.slot));
-		}
-		list.setAttribute('aria-activedescendant', `plugin-${this.slot}`);
+		const names = Array.from({ length: D.MAX_MIXPLUGINS }, (_, i) => pluginName(app, app.snd.m_MixPlugins[i])), nameKey = names.join('\n');
+		if(nameKey !== this.shownNames) list.setItems(names.map((name, i) => ({ value: String(i), index: String(i + 1).padStart(3, '0'), label: name || '–', dim: !name })));
+		this.shownNames = nameKey;
+		list.set(String(this.slot));
 		const key = `${this.slot} ${current?.pluginId1} ${current?.pluginId2}`;
 		if(key !== this.shown) this.build();
 		this.shown = key;
@@ -97,7 +82,7 @@ export class PluginPage implements Page {
 			textControl({ label: 'Name', enabled: isUsed, maxLength: () => 31, get: () => app.text(this.current?.name ?? ''), set: v => this.change({ name: app.encode(v) }) }),
 			h('div', { class: 'row' }, button('Remove', () => attempt(() => app.doc.removePlugins([slot])), { disabled: !isUsed() })),
 		]);
-		const users = { el: h('p', { style: 'color: var(--muted); margin: 8px 0 0' }), update: () => {
+		const users = { el: h('p', { class: 'hint' }), update: () => {
 			const channels = app.snd.ChnSettings.flatMap((chn, i) => (chn.nMixPlugin === slot + 1 ? [i + 1] : [])), instruments = app.snd.Instruments.flatMap((ins, i) => (ins?.nMixPlug === slot + 1 ? [i] : []));
 			const parts = [...(channels.length ? [`channel ${channels.join(', ')}`] : []), ...(instruments.length ? [`instrument ${instruments.join(', ')}`] : []), ...(this.current?.isMasterEffect ? ['the whole mix'] : [])];
 			users.el.textContent = !isUsed() ? '' : parts.length ? `Used by ${parts.join(' and ')}.` : 'Not used yet. Assign it to a channel (General page) or an instrument, or use it as a master effect.';

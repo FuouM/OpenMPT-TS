@@ -3,6 +3,7 @@
 // BSD-3-Clause, see LICENSE.
 // Tuning editor, based on mptrack/TuningDialog.cpp and mptrack/tuningRatioMapWnd.cpp.
 
+import { listBox } from 'soulwindow/vanilla';
 import * as D from '../src/defs.ts';
 import {
 	addTunings, assignTuning, centsToRatio, createTuning, editTuning, exportScala, exportTuning, exportTuningCollection, importTunings, instrumentsWithTuning, MAX_TUNING_NOTE_NAME, ratioToCents,
@@ -10,9 +11,9 @@ import {
 } from '../src/editor/index.ts';
 import type { Tuning } from '../src/tuning.ts';
 import type { App } from './app.ts';
-import { alertDialog, attempt, button, type Control, h, iconButton, type MenuItem, numberControl, showMenu, textControl, toast } from './dom.ts';
+import { alertDialog, attempt, button, type Control, formRow, h, iconButton, menuButton, type MenuItem, numberControl, textControl, textInput, toast } from './dom.ts';
 import { download, pickFiles } from './files.ts';
-import { commitOnEnter, songDialog } from './songdialogs.ts';
+import { songDialog } from './songdialogs.ts';
 
 const MAX_GROUP_SIZE = 256;
 
@@ -30,8 +31,8 @@ export async function tuningDialog(app: App): Promise<void> {
 		if(tuning) attempt(() => editTuning(doc, tuning, fn));
 	};
 
-	const list = h('select', { size: 12, 'aria-label': 'Tunings', onchange: () => {
-		index = list.selectedIndex;
+	const list = listBox({ ariaLabel: 'Tunings', onSelect: v => {
+		index = Number(v);
 		update();
 	} });
 	const add = (created: readonly Tuning[]): void => {
@@ -66,18 +67,18 @@ export async function tuningDialog(app: App): Promise<void> {
 	});
 	const duplicate = iconButton('copy', 'Duplicate the tuning', () => { if(current()) add([current()!]); });
 	const tools = h('div', { class: 'row' },
-		button('New', e => showMenu((Object.entries(TUNING_TYPES) as [TuningKind, string][]).map(([kind, label]) => ({ label, run: () => add([createTuning(kind)]) })), e.currentTarget as HTMLElement), { class: 'dropdown', 'aria-haspopup': 'menu' }),
-		duplicate, remove, button('Import…', () => { void importFiles(); }), button('Export', e => showMenu(exportMenu(), e.currentTarget as HTMLElement), { class: 'dropdown', 'aria-haspopup': 'menu' }));
+		menuButton('New', () => (Object.entries(TUNING_TYPES) as [TuningKind, string][]).map(([kind, label]) => ({ label, run: () => add([createTuning(kind)]) }))),
+		duplicate, remove, button('Import…', () => { void importFiles(); }), menuButton('Export', () => exportMenu()));
 
 	const hasGroups = (): boolean => (current()?.GetGroupSize() ?? 0) > 0;
 	const controls: Control[] = [
 		textControl({ label: 'Name', enabled: () => Boolean(current()), get: () => current()?.name ?? '', set: v => change(t => { t.name = v; }) }),
 		numberControl({ label: 'Notes per group', min: 1, max: MAX_GROUP_SIZE, enabled: hasGroups, title: 'The ratios repeat after this number of notes', get: () => current()?.GetGroupSize() ?? 0, set: v => change(t => t.ChangeGroupsize(Math.round(v))) }),
-		numberControl({ label: 'Group ratio', min: 0.03, max: 1000, step: 'any', digits: 6, enabled: hasGroups, title: 'Ratio of a note to the same note in the previous group; 2 = octave', get: () => current()?.GetGroupRatio() ?? 0, set: v => change(t => t.ChangeGroupRatio(v)) }),
+		numberControl({ label: 'Group ratio', min: 0.03, max: 1000, digits: 6, enabled: hasGroups, title: 'Ratio of a note to the same note in the previous group; 2 = octave', get: () => current()?.GetGroupRatio() ?? 0, set: v => change(t => t.ChangeGroupRatio(v)) }),
 		numberControl({ label: 'Fine steps', min: 0, max: 255, enabled: () => Boolean(current()), title: 'Steps of portamento effects between two notes', get: () => current()?.fineStepCount ?? 0, set: v => change(t => t.SetFineStepCount(Math.round(v))) }),
 	];
 	const kindText = h('p', { class: 'hint' }), usage = h('p', { class: 'hint' });
-	const factor = h('input', { type: 'text', inputmode: 'decimal', 'aria-label': 'Factor for all ratios', placeholder: 'e.g. 1.5 or 3/2', onkeydown: (e: KeyboardEvent) => {
+	const factor = textInput({ inputmode: 'decimal', 'aria-label': 'Factor for all ratios', placeholder: 'e.g. 1.5 or 3/2', onkeydown: (e: KeyboardEvent) => {
 		if(e.key !== 'Enter') return;
 		e.preventDefault();
 		multiply();
@@ -93,7 +94,7 @@ export async function tuningDialog(app: App): Promise<void> {
 	});
 
 	const body = h('tbody'), rows: { update: () => void }[] = [];
-	let shown = '';
+	let shown = '', shownNames = '';
 	const buildRows = (): void => {
 		const tuning = current(), kind = tuning && tuningKind(tuning), size = tuning?.GetGroupSize() ?? 0;
 		const { first, last } = kind === 'general' ? tuning!.GetNoteRange() : { first: 0, last: size - 1 }, key = `${kind} ${first} ${last}`;
@@ -103,7 +104,7 @@ export async function tuningDialog(app: App): Promise<void> {
 		body.replaceChildren();
 		for(let note = first; note <= last; note++) {
 			const input = (label: string, set: (v: string) => void, props: Record<string, unknown> = {}): HTMLInputElement => {
-				const el = h('input', { type: 'text', 'aria-label': `${label} of note ${note}`, autocomplete: 'off', spellcheck: 'false', onkeydown: commitOnEnter, onchange: () => {
+				const el = textInput({ 'aria-label': `${label} of note ${note}`, onchange: () => {
 					set(el.value.trim());
 					row.update();
 				}, ...props });
@@ -132,16 +133,18 @@ export async function tuningDialog(app: App): Promise<void> {
 	const ratioText = (note: number): string => String(Number(current()!.GetRatio(note).toFixed(6)));
 	const centsText = (note: number): string => ratioToCents(current()!.GetRatio(note)).toFixed(2).replace(/^-0\.00$/, '0.00');
 	const details = h('div', { class: 'tuning-details' }, kindText, ...controls.map(c => c.el),
-		h('div', { class: 'prop' }, h('span', { class: 'label' }, 'Multiply ratios'), h('span', { class: 'macro-fixed' }, factor, button('Multiply', multiply))),
-		h('div', { class: 'tuning-notes', tabindex: '-1' }, h('table', {}, h('thead', {}, h('tr', {}, ...['Note', 'Name', 'Ratio', 'Cents'].map(t => h('th', { scope: 'col' }, t)))), body)),
+		formRow('Multiply ratios', h('span', { class: 'macro-fixed' }, factor, button('Multiply', multiply))),
+		h('div', { class: 'sw-table-wrap tuning-notes', tabindex: '-1' }, h('table', { class: 'sw-table' }, h('thead', {}, h('tr', {}, ...['Note', 'Name', 'Ratio', 'Cents'].map(t => h('th', { scope: 'col' }, t)))), body)),
 		usage, h('div', { class: 'row' }, assign));
-	const empty = h('p', { class: 'empty' }, 'This song has no tunings. Create one, or import a file (.tun, .tc or .scl).');
+	const empty = h('p', { class: 'ds-empty-state' }, 'This song has no tunings. Create one, or import a file (.tun, .tc or .scl).');
 
 	const update = (): void => {
 		index = Math.max(0, Math.min(index, tunings().length - 1));
 		const tuning = current();
-		list.replaceChildren(...tunings().map(t => h('option', {}, t.name || 'Unnamed')));
-		list.selectedIndex = tuning ? index : -1;
+		const names = JSON.stringify(tunings().map(t => t.name));
+		if(names !== shownNames) list.setItems(tunings().map((t, i) => ({ value: String(i), label: t.name || 'Unnamed' })));
+		shownNames = names;
+		list.set(tuning ? String(index) : null);
 		remove.disabled = duplicate.disabled = !tuning;
 		details.hidden = !tuning;
 		empty.hidden = Boolean(tuning);
@@ -155,7 +158,7 @@ export async function tuningDialog(app: App): Promise<void> {
 		assign.hidden = !ins;
 		assign.textContent = ins?.pTuning === tuning ? `Do Not Use for Instrument ${app.instrument}` : `Use for Instrument ${app.instrument}`;
 	};
-	await songDialog(app, 'Tunings', [h('div', { class: 'tuning-dialog' }, h('div', { class: 'tuning-list' }, list, tools), details, empty)], update);
+	await songDialog(app, 'Tunings', [h('div', { class: 'tuning-dialog' }, h('div', { class: 'tuning-list' }, list, tools), details, empty)], update, { tall: true });
 }
 
 /** Reads a number or fraction such as `3/2`. */

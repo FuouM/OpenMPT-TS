@@ -2,10 +2,11 @@
 // BSD-3-Clause, see LICENSE.
 // Lists of the keyboard shortcuts, and the dialog that changes them (mptrack/KeyConfigDlg.cpp).
 
+import { button as swButton, checkbox, kbd } from 'soulwindow/vanilla';
 import { isModifier, type KeyBindings, type KeyCommand, keyName, noteKeyName, NOTES } from '../src/editor/index.ts';
 import type { App } from './app.ts';
 import { keyLabel } from './commands.ts';
-import { attempt, button, dialog, h, iconButton, toast } from './dom.ts';
+import { attempt, button, dialog, h, iconButton, textInput, toast } from './dom.ts';
 import { download, pickFiles } from './files.ts';
 
 type Entry = readonly [id: string, command: KeyCommand];
@@ -18,18 +19,18 @@ function byGroup(keys: KeyBindings): Map<string, Entry[]> {
 /** Shows all keys. */
 export async function showKeys(app: App): Promise<void> {
 	const { keys } = app, label = (id: string): string => keyLabel(keys.keys(id)[0] ?? '', NOTES) || '–';
-	const table = (name: string, rows: readonly (readonly [string, string])[]): HTMLElement =>
-		h('section', {}, h('h3', {}, name), h('table', {}, h('tbody', {}, ...rows.map(([key, text]) => h('tr', {}, h('th', { scope: 'row' }, h('kbd', {}, key)), h('td', {}, text))))));
-	const octave = (first: number): string => `${[0, 1, 2].map(i => label(`note.${first + i}`)).join(' ')} …`;
+	const table = (name: string, rows: readonly (readonly [readonly string[], string])[]): HTMLElement =>
+		h('section', {}, h('h3', {}, name), h('table', {}, h('tbody', {}, ...rows.map(([keyList, text]) => h('tr', {}, h('th', { scope: 'row' }, ...keyList.flatMap(key => [kbd({ keys: key }), ' '])), h('td', {}, text))))));
+	const octave = (first: number): string[] => [...[0, 1, 2].map(i => label(`note.${first + i}`)), '…'];
 	const groups = byGroup(keys);
 	const notes = (groups.get('Notes') ?? []).filter(([id]) => !/\d$/.test(id));
 	groups.delete('Notes');
 	const change = await dialog('Keyboard Shortcuts', [h('div', { class: 'key-list', tabindex: '0' },
 		table('Notes', [
-			[octave(0), 'Notes in the current octave'], [octave(12), 'One octave higher'], [octave(24), 'Two octaves higher'], ['Shift+note', 'Chord'], ['0–9', 'Octave of the note at the cursor'],
-			...notes.map(([id, { label: text }]) => [keys.keys(id).map(key => keyLabel(key, NOTES)).join(', '), text] as const),
+			[octave(0), 'Notes in the current octave'], [octave(12), 'One octave higher'], [octave(24), 'Two octaves higher'], [['Shift+note'], 'Chord'], [['0–9'], 'Octave of the note at the cursor'],
+			...notes.map(([id, { label: text }]) => [keys.keys(id).map(key => keyLabel(key, NOTES)), text] as const),
 		]),
-		...[...groups].map(([name, list]) => table(name, list.flatMap(([id, c]) => (keys.keys(id).length ? [[keys.keys(id).map(key => keyLabel(key)).join(', '), c.label] as const] : [])))))],
+		...[...groups].map(([name, list]) => table(name, list.flatMap(([id, c]) => (keys.keys(id).length ? [[keys.keys(id).map(key => keyLabel(key)), c.label] as const] : [])))))],
 	[{ label: 'Change…', value: true }, { label: 'Close', value: false, kind: 'primary' }], { wide: true });
 	if(change) await keyDialog(app);
 }
@@ -85,13 +86,14 @@ export async function keyDialog(app: App): Promise<void> {
 		const others = keys.keys(id).map(key => keys.conflicts(id, key));
 		row.classList.toggle('changed', keys.isChanged(id));
 		row.lastElementChild!.replaceChildren(
-			...keys.keys(id).map((key, i) => h('span', { class: others[i].length ? 'key conflict' : 'key', title: others[i].length ? `Also used for ${others[i].map(nameOf).join(', ')}` : undefined }, keyLabel(key, page),
-				iconButton('close', `Remove ${keyLabel(key, page)} from ${command.label}`, () => {
+			...keys.keys(id).map((key, i) => kbd({
+				keys: keyLabel(key, page), conflict: others[i].length > 0, title: others[i].length ? `Also used for ${others[i].map(nameOf).join(', ')}` : undefined, onRemove: () => {
 					keys.unassign(id, key);
 					for(const other of rows.keys()) updateRow(other);
 					row.querySelector<HTMLElement>('.add')!.focus();
-				}))),
-			h('button', { type: 'button', class: isRecording ? 'add active' : 'add', 'aria-label': `Add a key for ${command.label}`, onclick: () => (isRecording ? stopRecording() : startRecording(id)) }, isRecording ? 'Press keys…' : 'Add'),
+				},
+			})),
+			swButton({ text: isRecording ? 'Press keys…' : 'Add', size: 'sm', active: isRecording, class: 'add', ariaLabel: `Add a key for ${command.label}`, onClick: () => (isRecording ? stopRecording() : startRecording(id)) }),
 			...(keys.isChanged(id) ? [iconButton('undo', `Reset the keys of ${command.label}`, () => {
 				keys.reset(id);
 				for(const other of rows.keys()) updateRow(other);
@@ -108,10 +110,10 @@ export async function keyDialog(app: App): Promise<void> {
 	const updateAll = (): void => { for(const id of rows.keys()) updateRow(id); };
 	updateAll();
 
-	const onlyConflicts = h('input', { type: 'checkbox', onchange: () => applyFilter() });
-	const filter = h('input', { type: 'search', placeholder: 'Find a command or key', 'aria-label': 'Find a command or key', oninput: () => applyFilter() });
+	const onlyConflicts = checkbox({ text: 'Only conflicts', onChange: () => applyFilter() });
+	const filter = textInput({ type: 'search', placeholder: 'Find a command or key', 'aria-label': 'Find a command or key', oninput: () => applyFilter() });
 	const applyFilter = (): void => {
-		const text = filter.value.trim().toLowerCase(), conflicts = onlyConflicts.checked ? keys.allConflicts() : null;
+		const text = filter.value.trim().toLowerCase(), conflicts = onlyConflicts.input.checked ? keys.allConflicts() : null;
 		for(const [id, row] of rows) {
 			const { label, page } = keys.all.get(id)!;
 			row.hidden = !(`${label} ${keys.keys(id).map(key => keyLabel(key, page)).join(' ')}`.toLowerCase().includes(text) && (!conflicts || conflicts.has(id)));
@@ -119,7 +121,7 @@ export async function keyDialog(app: App): Promise<void> {
 		for(const section of list.children) (section as HTMLElement).hidden = !section.querySelector('.key-row:not([hidden])');
 	};
 	const body = h('div', { class: 'key-dialog' },
-		h('div', { class: 'row' }, filter, h('label', { class: 'field' }, onlyConflicts, 'Only conflicts'), h('span', { class: 'spacer' }),
+		h('div', { class: 'row' }, filter, onlyConflicts, h('span', { class: 'spacer' }),
 			button('Import…', () => {
 				void (async () => {
 					const [file] = await pickFiles({ accept: '.json' });
@@ -143,12 +145,12 @@ export async function keyDialog(app: App): Promise<void> {
 					keys.reset();
 					updateAll();
 					say('All commands have their default keys again.');
-				}, { class: 'danger' }), button('Cancel', () => say('')));
+				}, { kind: 'danger' }), button('Cancel', () => say('')));
 				message.querySelector('button')!.focus();
 			})),
 		message, list);
 	// While a key is recorded, no control may react to it.
-	body.addEventListener('keydown', e => { if(recording) record(e); else if(e.key === 'Enter' && e.target === filter) e.preventDefault(); }, true);
+	body.addEventListener('keydown', e => { if(recording) record(e); }, true);
 	body.addEventListener('focusout', e => { if(recording && e.relatedTarget && !(e.relatedTarget as HTMLElement).matches('.add')) stopRecording(); });
-	await dialog('Change Keyboard Shortcuts', [body], [{ label: 'Close', value: true, kind: 'primary' }], { wide: true });
+	await dialog('Change Keyboard Shortcuts', [body], [{ label: 'Close', value: true, kind: 'primary' }], { wide: true, class: 'tall', enter: false });
 }

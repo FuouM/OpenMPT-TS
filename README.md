@@ -22,6 +22,7 @@ npm run build:web  # only builds it: dist-web/ can be put on any static web serv
 
 It opens and saves files on your computer; nothing is uploaded. Most keys are the same as in OpenMPT; F1 shows them, and they can be changed there.
 The user interface was written for the browser and is not a port of the original one. It was only tested in Chromium.
+It is made with the [SoulWindow](https://github.com/FuouM/soulwindow) design system. View > Settings changes the theme, the accent colour and the layout (desktop or phone).
 
 `src/editor` contains the editing functions without any user interface.
 

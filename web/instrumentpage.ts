@@ -8,7 +8,7 @@ import type { ModInstrument } from '../src/instrument.ts';
 import type { Tuning } from '../src/tuning.ts';
 import { clamp } from '../src/util.ts';
 import { affects, type App } from './app.ts';
-import { attempt, button, checkControl, type Control, formDialog, group, h, iconButton, type MenuItem, numberControl, selectControl, showMenu, sliderControl, textControl, toast } from './dom.ts';
+import { attempt, box, button, checkControl, type Control, formDialog, group, h, iconButton, menuButton, type MenuItem, numberControl, selectControl, showMenu, sliderControl, textControl, toast, toolbar } from './dom.ts';
 import { EnvelopeView } from './envelopeview.ts';
 import { download, type Files } from './files.ts';
 import type { Page, PageContext } from './pages.ts';
@@ -28,7 +28,7 @@ export class InstrumentPage implements Page {
 	private readonly envelope: EnvelopeView;
 	private readonly empty: HTMLElement;
 	private readonly body: HTMLElement;
-	private readonly map = h('div', { class: 'note-map', tabindex: '0', role: 'listbox', 'aria-label': 'Note map', title: 'Digits set the sample, note keys the note that is played' });
+	private readonly map = h('div', { class: 'sw-list note-map', tabindex: '0', role: 'listbox', 'aria-label': 'Note map', title: 'Digits set the sample, note keys the note that is played' });
 	private mapNote = D.NOTE_MIDDLEC - D.NOTE_MIN;
 
 	constructor({ app, files }: PageContext) {
@@ -91,16 +91,16 @@ export class InstrumentPage implements Page {
 				number('MIDI program', 'nMidiProgram', 0, 128, { title: '0 = none' }), number('MIDI bank', 'wMidiBank', 0, 16384, { title: '0 = none' }),
 				number('Pitch bend range', 'midiPWD', -128, 127),
 			]),
-			{ el: h('fieldset', {}, h('legend', {}, 'Note Map'), this.map, h('div', { class: 'row' }, button('Change', e => showMenu(this.mapMenu(), e.currentTarget as HTMLElement), { class: 'dropdown', 'aria-haspopup': 'menu' }))), update: () => this.updateMap() },
+			{ el: box('Note Map', [this.map, h('div', { class: 'row' }, menuButton('Change', () => this.mapMenu()))]), update: () => this.updateMap() },
 		];
-		this.empty = h('div', { class: 'empty' });
+		this.empty = h('div', { class: 'ds-empty-state' });
 		this.body = h('div', { class: 'scroll' }, h('div', { class: 'columns' }, this.envelope.el, ...this.controls.slice(1).map(c => c.el)));
 		this.el = h('section', { class: 'page', 'aria-label': 'Instruments' },
-			h('div', { class: 'toolbar' }, this.controls[0].el, h('span', { class: 'button-group' },
+			toolbar(this.controls[0].el, h('span', { class: 'button-group' },
 				iconButton('add', 'New instrument', () => attempt(() => app.selectInstrument(app.doc.insertInstrument()))),
 				iconButton('open', 'Load a file into this instrument', () => { void files.importSamples(this.isEmpty ? undefined : { instrument: app.instrument }); }),
 				iconButton('save', 'Export this instrument', () => { void this.export(); })),
-			button('Edit', e => showMenu(this.menu(), e.currentTarget as HTMLElement), { class: 'dropdown', 'aria-haspopup': 'menu' })),
+			menuButton('Edit', () => this.menu())),
 			this.empty, this.body);
 
 		this.map.addEventListener('pointerdown', e => {
@@ -143,7 +143,7 @@ export class InstrumentPage implements Page {
 			this.empty.replaceChildren(h('p', {}, `The ${app.doc.formatName} format has no instruments, only samples.`), h('div', { class: 'row' }, button('Convert the Song…', () => { void files.convert(); })));
 		} else {
 			this.empty.replaceChildren(h('p', {}, app.snd.m_nInstruments ? 'No instrument is selected.' : 'This song uses its samples directly. Instruments add envelopes, note maps and filters to them.'), h('div', { class: 'row' },
-				...(app.snd.m_nInstruments ? [] : [button('Convert Samples to Instruments', () => attempt(() => { app.doc.convertSamplesToInstruments(); app.selectInstrument(Math.max(1, app.instrument)); }), { class: 'primary' })]),
+				...(app.snd.m_nInstruments ? [] : [button('Convert Samples to Instruments', () => attempt(() => { app.doc.convertSamplesToInstruments(); app.selectInstrument(Math.max(1, app.instrument)); }), { kind: 'primary' })]),
 				button('New Instrument', () => attempt(() => app.selectInstrument(app.doc.insertInstrument()))), button('Load Instrument…', () => { void files.importSamples(); })));
 		}
 	}
@@ -154,14 +154,15 @@ export class InstrumentPage implements Page {
 
 	private updateMap(): void {
 		const { app, map, ins } = this;
-		if(!map.childElementCount) for(let i = 0; i < NUM_NOTES; i++) map.append(h('div', { role: 'option', id: `map-${i}` }, h('span'), h('span'), h('span')));
+		if(!map.childElementCount) for(let i = 0; i < NUM_NOTES; i++) map.append(h('div', { class: 'sw-list-item', role: 'option', id: `map-${i}` }, h('span'), h('span'), h('span')));
 		for(let i = 0; i < NUM_NOTES; i++) {
 			const row = map.children[i], sample = ins.Keyboard[i];
 			const texts = [noteName(i + D.NOTE_MIN, app.settings.noteNames), noteName(ins.NoteMap[i], app.settings.noteNames), sample ? `${String(sample).padStart(2, '0')} ${app.text(app.snd.Samples[sample]?.name ?? '')}` : '··'];
 			texts.forEach((text, k) => { if(row.children[k].textContent !== text) row.children[k].textContent = text; });
+			row.classList.toggle('is-selected', i === this.mapNote);
 			row.setAttribute('aria-selected', String(i === this.mapNote));
 		}
-		if(map.dataset.instrument !== String(app.instrument)) map.scrollTop = (this.mapNote - 5) * 18;
+		if(map.dataset.instrument !== String(app.instrument)) map.scrollTop = (this.mapNote - 5) * (map.children[0] as HTMLElement).offsetHeight;
 		map.dataset.instrument = String(app.instrument);
 	}
 	private selectNote(note: number): void {

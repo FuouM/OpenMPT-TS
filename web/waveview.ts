@@ -7,7 +7,7 @@ import { sample as ops } from '../src/editor/index.ts';
 import type { ModSample } from '../src/sample.ts';
 import { clamp } from '../src/util.ts';
 import type { App } from './app.ts';
-import { attempt, fitCanvas, h, newMergeKey } from './dom.ts';
+import { attempt, canvasColors, fitCanvas, h, newMergeKey } from './dom.ts';
 
 /** Highest zoom in pixels per frame */
 const MAX_ZOOM = 24;
@@ -155,23 +155,23 @@ export class WaveView {
 	private draw(): void {
 		const { width, height, zoom } = this, smp = this.sample;
 		if(!width || !height) return;
-		const g = fitCanvas(this.canvas, width, height), style = getComputedStyle(document.documentElement), color = (name: string): string => style.getPropertyValue(`--${name}`);
-		g.fillStyle = color('pat-bg');
+		const g = fitCanvas(this.canvas, width, height), colors = canvasColors();
+		g.fillStyle = colors.background;
 		g.fillRect(0, 0, width, height);
 		if(!smp) return;
 		const { numChannels, nLength, is16Bit } = smp, data = ops.waveform(smp), part = height / numChannels, scale = (part / 2 - 3) / (is16Bit ? 32768 : 128);
 		const { selection } = this;
 		if(selection && selection.end > selection.start) {
-			g.fillStyle = color('pat-selection');
+			g.fillStyle = colors.selection;
 			const x = this.x(selection.start), single = selection.channel !== undefined;
 			g.fillRect(x, single ? selection.channel! * part : 0, Math.max(1, this.x(selection.end) - x), single ? part : height);
 		}
 		for(let c = 0; c < numChannels; c++) {
 			const middle = part * (c + 0.5);
-			g.fillStyle = color('wave-centre');
+			g.fillStyle = colors.centre;
 			g.fillRect(0, Math.round(middle), width, 1);
 			if(c) g.fillRect(0, Math.round(part * c), width, 1);
-			g.fillStyle = g.strokeStyle = color('wave');
+			g.fillStyle = g.strokeStyle = colors.wave;
 			if(zoom < 2) {
 				g.beginPath();
 				for(let i = Math.max(0, Math.floor(this.first) - 1); i < nLength && this.x(i - 1) < width; i++) {
@@ -197,30 +197,30 @@ export class WaveView {
 			}
 		}
 
-		const line = (frame: number, name: string, label = '', top = false): void => {
+		const line = (frame: number, color: string, label = '', top = false): void => {
 			const x = Math.round(this.x(frame));
 			if(x < -20 || x > width + 20) return;
-			g.fillStyle = color(name);
+			g.fillStyle = color;
 			g.fillRect(clamp(x, 0, width - 1), 0, 1, height);
 			if(!label) return;
-			g.font = `11px ${style.getPropertyValue('--sans')}`;
+			g.font = colors.font;
 			const w = g.measureText(label).width + 6, left = clamp(x, 0, width - w), y = top ? 0 : height - 15;
 			g.fillRect(left, y, w, 15);
-			g.fillStyle = color('pat-bg');
+			g.fillStyle = colors.background;
 			g.fillText(label, left + 3, y + 11);
 		};
 		const loop = ops.getLoop(smp), sustain = ops.getLoop(smp, true);
 		if(loop.end) {
-			line(loop.start, 'loop', loop.enabled ? 'Loop' : '(Loop)');
-			line(loop.end, 'loop', 'End');
+			line(loop.start, colors.loop, loop.enabled ? 'Loop' : '(Loop)');
+			line(loop.end, colors.loop, 'End');
 		}
 		if(sustain.end) {
-			line(sustain.start, 'sustain', sustain.enabled ? 'Sustain' : '(Sustain)', true);
-			line(sustain.end, 'sustain', 'End', true);
+			line(sustain.start, colors.sustain, sustain.enabled ? 'Sustain' : '(Sustain)', true);
+			line(sustain.end, colors.sustain, 'End', true);
 		}
-		smp.cues.forEach((cue, i) => { if(this.app.doc.specs.volcommands.includes('o') && cue < nLength) line(cue, 'muted', String(i + 1), true); });
-		if(selection && selection.start === selection.end) line(selection.start, 'accent');
-		for(const pos of this.playing) line(pos, 'play-line');
+		smp.cues.forEach((cue, i) => { if(this.app.doc.specs.volcommands.includes('o') && cue < nLength) line(cue, colors.cue, String(i + 1), true); });
+		if(selection && selection.start === selection.end) line(selection.start, colors.cursor);
+		for(const pos of this.playing) line(pos, colors.playing);
 	}
 
 	// ---------------------------------------------------------------- Mouse

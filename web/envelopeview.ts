@@ -10,7 +10,7 @@ import {
 import type { InstrumentEnvelope } from '../src/instrument.ts';
 import { clamp } from '../src/util.ts';
 import type { App } from './app.ts';
-import { attempt, button, checkControl, type Control, fitCanvas, formDialog, h, type MenuItem, newMergeKey, selectControl, showMenu } from './dom.ts';
+import { attempt, box, canvasColors, checkControl, type Control, fitCanvas, formDialog, h, menuButton, type MenuItem, newMergeKey, selectControl, showMenu, toolbar } from './dom.ts';
 
 const RADIUS = 4, MARGIN = 10;
 
@@ -42,8 +42,7 @@ export class EnvelopeView implements Control {
 			checkControl({ label: 'Filter instead of pitch', enabled: () => this.type === 'pitch' && (this.env.dwFlags & D.ENV_ENABLED) !== 0, get: () => (this.env.dwFlags & D.ENV_FILTER) !== 0, set: v => enableEnvelope(app.doc, app.instrument, 'pitch', true, v) }),
 			flag('Loop', D.ENV_LOOP, 'loop'), flag('Sustain', D.ENV_SUSTAIN, 'sustain'), flag('Carry', D.ENV_CARRY, 'carry', () => hasPoints() && !isXM()),
 		];
-		this.el = h('fieldset', { class: 'envelope' }, h('legend', {}, 'Envelopes'), h('div', { class: 'row' }, ...this.controls.map(c => c.el),
-			button('Point', e => showMenu(this.menu(), e.currentTarget as HTMLElement), { class: 'dropdown', 'aria-haspopup': 'menu' }), this.info), this.box);
+		this.el = box('Envelopes', [toolbar(...this.controls.map(c => c.el), menuButton('Point', () => this.menu()), this.info), this.box], { class: 'envelope' });
 		new ResizeObserver(() => this.invalidate()).observe(this.box);
 		this.box.addEventListener('pointerdown', e => this.pointerDown(e));
 		this.box.addEventListener('contextmenu', e => {
@@ -113,45 +112,45 @@ export class EnvelopeView implements Control {
 	private draw(): void {
 		const { clientWidth: width, clientHeight: height } = this.box;
 		if(!width || !height || !this.app.snd.Instruments[this.app.instrument]) return;
-		const g = fitCanvas(this.canvas, width, height), style = getComputedStyle(document.documentElement), color = (name: string): string => style.getPropertyValue(`--${name}`), { env, maxValue } = this;
-		g.fillStyle = color('pat-bg');
+		const g = fitCanvas(this.canvas, width, height), colors = canvasColors(), { env, maxValue } = this;
+		g.fillStyle = colors.background;
 		g.fillRect(0, 0, width, height);
 		// Beats of the default speed
 		const speed = this.app.doc.order.defaultSpeed;
 		for(let step = speed, tick = 0; tick < this.ticks; tick += this.x(step) - this.x(0) < 8 ? step * 4 : step) {
-			g.fillStyle = color(tick % (step * 4) === 0 ? 'pat-line' : 'pat-beat');
+			g.fillStyle = tick % (step * 4) === 0 ? colors.measure : colors.beat;
 			g.fillRect(Math.round(this.x(tick)), 0, 1, height);
 		}
-		g.fillStyle = color('wave-centre');
+		g.fillStyle = colors.centre;
 		g.fillRect(0, Math.round(this.y(this.type === 'volume' ? 0 : Math.ceil(maxValue / 2))), width, 1);
 		const { nodes } = env, isOn = (env.dwFlags & D.ENV_ENABLED) !== 0;
-		const span = (from: number, to: number, name: string, label: string, top: number): void => {
+		const span = (from: number, to: number, color: string, label: string, top: number): void => {
 			const x1 = this.x(nodes[from].tick), x2 = this.x(nodes[to].tick);
-			g.fillStyle = color(name);
+			g.fillStyle = color;
 			g.fillRect(x1, 0, 1, height);
 			g.fillRect(x2, 0, 1, height);
 			g.globalAlpha = 0.1;
 			g.fillRect(x1, 0, x2 - x1, height);
 			g.globalAlpha = 1;
-			g.font = `11px ${style.getPropertyValue('--sans')}`;
+			g.font = colors.font;
 			g.fillText(label, Math.min(x1 + 4, width - 50), top);
 		};
-		if(nodes.length && env.dwFlags & D.ENV_LOOP) span(env.nLoopStart, env.nLoopEnd, 'loop', 'Loop', height - 4);
-		if(nodes.length && env.dwFlags & D.ENV_SUSTAIN) span(env.nSustainStart, env.nSustainEnd, 'sustain', 'Sustain', 12);
-		if(env.nReleaseNode !== D.ENV_RELEASE_NODE_UNSET && nodes[env.nReleaseNode]) span(env.nReleaseNode, env.nReleaseNode, 'play-line', 'Release', 24);
+		if(nodes.length && env.dwFlags & D.ENV_LOOP) span(env.nLoopStart, env.nLoopEnd, colors.loop, 'Loop', height - 4);
+		if(nodes.length && env.dwFlags & D.ENV_SUSTAIN) span(env.nSustainStart, env.nSustainEnd, colors.sustain, 'Sustain', 12);
+		if(env.nReleaseNode !== D.ENV_RELEASE_NODE_UNSET && nodes[env.nReleaseNode]) span(env.nReleaseNode, env.nReleaseNode, colors.playing, 'Release', 24);
 		g.globalAlpha = isOn ? 1 : 0.45;
-		g.strokeStyle = g.fillStyle = color('wave');
+		g.strokeStyle = g.fillStyle = colors.wave;
 		g.lineWidth = 1.5;
 		g.beginPath();
 		for(const node of nodes) g.lineTo(this.x(node.tick), this.y(node.value));
 		g.stroke();
 		nodes.forEach((node, i) => {
 			const r = i === this.point ? RADIUS + 1 : RADIUS - 1;
-			g.fillStyle = color(i === this.point ? 'pat-cursor' : 'wave');
+			g.fillStyle = i === this.point ? colors.cursor : colors.wave;
 			g.fillRect(this.x(node.tick) - r, this.y(node.value) - r, 2 * r, 2 * r);
 		});
 		g.globalAlpha = 1;
-		g.fillStyle = color('play-line');
+		g.fillStyle = colors.playing;
 		for(const tick of this.playing) g.fillRect(this.x(Math.min(tick, this.ticks)), 0, 1, height);
 	}
 

@@ -2,10 +2,11 @@
 // BSD-3-Clause, see LICENSE.
 // Properties of the song and its channels, based on mptrack/Ctrl_gen.cpp, mptrack/View_gen.cpp and mptrack/dlg_misc.cpp.
 
+import { fieldRow } from 'soulwindow/vanilla';
 import * as D from '../src/defs.ts';
 import { type SongProperties } from '../src/editor/index.ts';
 import { affects, type App } from './app.ts';
-import { attempt, button, checkControl, colorToCss, type Control, cssToColor, group, h, iconButton, newMergeKey, numberControl, selectControl, sliderControl, textControl } from './dom.ts';
+import { attempt, box, button, checkControl, colorToCss, type Control, cssToColor, group, h, iconButton, newMergeKey, numberControl, selectControl, sliderControl, textControl } from './dom.ts';
 import type { Page, PageContext } from './pages.ts';
 import { behaviourDialog, macroDialog, swingDialog } from './songdialogs.ts';
 import { pluginOptions } from './plugins.ts';
@@ -31,7 +32,7 @@ export class GeneralPage implements Page {
 			group('Song', [
 				textControl({ label: 'Title', maxLength: () => specs().modNameLengthMax, get: () => app.text(app.snd.m_songName), set: v => set('title')(app.encode(v)) }),
 				textControl({ label: 'Artist', enabled: () => specs().hasArtistName, get: () => app.text(app.snd.m_songArtist), set: v => set('artist')(app.encode(v)) }),
-				{ el: h('div', { class: 'prop' }, h('span', { style: 'color: var(--muted)' }, 'Format'), h('span', { class: 'format-name' })), update: () => {
+				{ el: fieldRow({ label: 'Format', control: h('span', { class: 'format-name' }) }), update: () => {
 					this.el.querySelector('.format-name')!.textContent = `${app.doc.formatName}${app.text(app.snd.trackerName) ? `, made with ${app.text(app.snd.trackerName)}` : ''}`;
 				} },
 				h('div', { class: 'row' }, button('Convert to Another Format…', () => { void files.convert(); })),
@@ -59,7 +60,7 @@ export class GeneralPage implements Page {
 				numberControl({ label: 'Rows per beat', min: 1, max: D.MAX_ROWS_PER_BEAT, get: () => app.snd.m_nDefaultRowsPerBeat, set: set('rowsPerBeat') }),
 				numberControl({ label: 'Rows per measure', min: 1, max: D.MAX_ROWS_PER_MEASURE, get: () => app.snd.m_nDefaultRowsPerMeasure, set: set('rowsPerMeasure') }),
 				h('div', { class: 'row' }, button('Tempo Swing…', () => { void swingDialog(app); })),
-				{ el: h('p', { class: 'bpm', style: 'margin: 8px 0 0; color: var(--muted)' }), update: () => {
+				{ el: h('p', { class: 'bpm hint' }), update: () => {
 					const { defaultTempo, defaultSpeed } = app.doc.order, bpm = defaultTempo / D.TEMPO_FRACT, isModern = app.snd.m_nTempoMode === D.TempoMode.Modern, perBeat = defaultSpeed * app.snd.m_nDefaultRowsPerBeat;
 					this.el.querySelector('.bpm')!.textContent = `The song starts with ${(isModern ? bpm : app.snd.m_nTempoMode === D.TempoMode.Alternative ? (bpm * 60) / perBeat : (bpm * 24) / perBeat).toFixed(2)} beats per minute.`;
 				} },
@@ -70,8 +71,8 @@ export class GeneralPage implements Page {
 		];
 		const tools = h('div', { class: 'row' }, button('Add Channel', () => attempt(() => app.doc.insertChannels())), button('Remove Unused Channels', () => attempt(() => { const unused = app.doc.unusedChannels(), rest = Math.max(0, app.snd.GetNumChannels() - app.doc.specs.channelsMin); app.doc.removeChannels(unused.slice(-rest)); })));
 		this.el = h('section', { class: 'page', 'aria-label': 'General' }, h('div', { class: 'scroll' }, h('div', { class: 'columns' }, ...this.controls.map(c => c.el)),
-			h('fieldset', { style: 'margin-top: 10px' }, h('legend', {}, 'Channels'),
-				h('div', { class: 'table-scroll' }, h('table', { class: 'channel-table' }, h('thead', {}, h('tr', {}, ...['', 'Name', 'Colour', 'Mute', 'Volume', 'Panning', 'Surround', 'Plugin'].map(t => h('th', { scope: 'col' }, t)))), this.channels)), tools)));
+			box('Channels', [
+				h('div', { class: 'sw-table-wrap' }, h('table', { class: 'sw-table channel-table' }, h('thead', {}, h('tr', {}, ...['', 'Name', 'Colour', 'Mute', 'Volume', 'Panning', 'Surround', 'Plugin'].map(t => h('th', { scope: 'col' }, t)))), this.channels)), tools])));
 		for(const event of ['document', 'page'] as const) app.on(event, () => this.update());
 		app.on('change', parts => { if(affects(parts, 'song', 'orders', 'channels')) this.update(); });
 	}
@@ -93,7 +94,7 @@ export class GeneralPage implements Page {
 	private colorControl(chn: number): HTMLElement {
 		const { app } = this, get = (): number | undefined => app.snd.ChnSettings[chn]?.color, set = (color: number | null, merge?: string): void => app.doc.setChannelProperties(chn, { color }, { merge });
 		let merge = newMergeKey();
-		const input = h('input', { type: 'color', 'aria-label': `Colour of channel ${chn + 1}`, oninput: () => attempt(() => set(cssToColor(input.value), merge)), onchange: () => { merge = newMergeKey(); } });
+		const input = h('input', { type: 'color', class: 'sw-color', 'aria-label': `Colour of channel ${chn + 1}`, oninput: () => attempt(() => set(cssToColor(input.value), merge)), onchange: () => { merge = newMergeKey(); } });
 		const remove = iconButton('close', `Remove the colour of channel ${chn + 1}`, () => attempt(() => set(null)));
 		const el = h('span', { class: 'channel-color' }, input, remove);
 		this.channelControls.push({ el, update: () => {
@@ -111,10 +112,8 @@ export class GeneralPage implements Page {
 		const cell = (control: Control, label: string): HTMLElement => {
 			this.channelControls.push(control);
 			// The heading of the column is the visible label.
-			const input = control.el.querySelector('input, select')!;
+			const input = control.el.matches('input, select') ? control.el : control.el.querySelector('input, select')!;
 			input.setAttribute('aria-label', `${label} of channel ${chn + 1}`);
-			control.el.querySelector('label')!.remove();
-			control.el.className = '';
 			return h('td', {}, control.el);
 		};
 		const isIT = (): boolean => (type() & (D.MOD_TYPE_IT | D.MOD_TYPE_MPT)) !== 0;
