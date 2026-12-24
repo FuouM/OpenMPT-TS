@@ -34,7 +34,7 @@
   "devDependencies": {
     "@types/node": "^22.20.8",
     "bootstrap-icons": "^1.13.2",
-    "soulwindow": "https://codeload.github.com/FuouM/soulwindow/tar.gz/5aae2480a94963580f198069b6d6927cdcd8f5e9",
+    "soulwindow": "https://codeload.github.com/FuouM/soulwindow/tar.gz/refs/tags/v1.2.0",
     "typescript": "^5.9.3"
   }
 }
